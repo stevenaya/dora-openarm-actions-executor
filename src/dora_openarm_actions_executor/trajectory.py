@@ -1,103 +1,123 @@
 """Common trajectory timing and handoff, independent of the policy algorithm."""
 
 from dataclasses import dataclass, replace
-import math
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 
-def validate_time_scale(value):
-    """Return a positive finite duration multiplier."""
-    scale = float(value)
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("action time scale must be positive and finite")
-    return scale
+class ChunkError(ValueError):
+    """An `actions` input that violates the input contract."""
 
 
-def scale_interval_ns(interval_ns, time_scale):
-    """Scale a policy interval once, rounding to integral nanoseconds."""
-    scale = validate_time_scale(time_scale)
-    if interval_ns <= 0:
-        raise ValueError("action interval must be positive")
-    if scale == 1.0:
-        return interval_ns
-    scaled = interval_ns * scale
-    if not math.isfinite(scaled) or scaled > np.iinfo(np.int64).max:
-        raise ValueError("scaled action interval exceeds int64 nanoseconds")
-    result = round(scaled)
-    if result < 1:
-        raise ValueError("scaled action interval rounds below one nanosecond")
-    return result
-
-
-def _upsample_trajectory(positions, interval_ns, step_interval_ns, offset_ns=0):
-    """Use shape-preserving PCHIP on a fixed grid that includes the final pose."""
+def _interpolate(times_ns, positions, sample_ns):
+    """Evaluate shape-preserving PCHIP at absolute times, holding both end poses."""
     positions = np.asarray(positions, dtype=np.float32)
+    sample_ns = np.asarray(sample_ns, dtype=np.int64)
     if len(positions) == 1:
-        return positions
-    knot_ns = np.arange(len(positions), dtype=np.int64) * interval_ns
-    horizon_ns = knot_ns[-1]
-    steps = max(0, (horizon_ns - offset_ns + step_interval_ns - 1) // step_interval_ns)
-    sample_ns = offset_ns + np.arange(steps + 1, dtype=np.int64) * step_interval_ns
-    # Keep the command period fixed; sample past the horizon holds the final pose.
-    sample_ns = np.minimum(sample_ns, horizon_ns)
-    interpolator = PchipInterpolator(
-        knot_ns / 1e9, positions, axis=0, extrapolate=False
-    )
-    output = interpolator(sample_ns / 1e9).astype(np.float32)
+        return np.repeat(positions, len(sample_ns), axis=0)
+    # Seconds relative to the first knot: epoch nanoseconds exceed float64 precision.
+    knots = (times_ns - times_ns[0]) / 1e9
+    samples = (np.clip(sample_ns, times_ns[0], times_ns[-1]) - times_ns[0]) / 1e9
+    interpolator = PchipInterpolator(knots, positions, axis=0, extrapolate=False)
+    return interpolator(samples).astype(np.float32)
+
+
+def _control_grid(times_ns, positions, now_ns, step_ns):
+    """Resample on a fixed period from now; the last sample is the exact final pose."""
+    steps = max(0, (int(times_ns[-1]) - now_ns + step_ns - 1) // step_ns)
+    sample_ns = now_ns + np.arange(steps + 1, dtype=np.int64) * step_ns
+    # Keep the command period fixed; a sample past the horizon holds the final pose.
+    output = _interpolate(times_ns, positions, sample_ns)
     output[-1] = positions[-1]
-    return output
+    return sample_ns, output
 
 
-def _blend_trajectories(previous, current, step_interval_ns, duration_ns=None):
-    if previous is None or len(previous) == 0 or duration_ns == 0:
+def _policy_rows(times_ns, positions, now_ns):
+    """Command one point now, then every remaining row at its own time point."""
+    future = times_ns > now_ns
+    sample_ns = np.concatenate(([now_ns], times_ns[future])).astype(np.int64)
+    first = _interpolate(times_ns, positions, sample_ns[:1])
+    return sample_ns, np.concatenate((first, positions[future])).astype(np.float32)
+
+
+def _blend_trajectories(old, sample_ns, current, duration_ns=None):
+    """Mix the old trajectory, read by time, into the head of the new one."""
+    limit = int(old.times_ns[-1] - sample_ns[0])
+    if limit < 0 or duration_ns == 0:
         return current, 0
-
-    count = min(len(previous), len(current))
     if duration_ns is not None:
-        steps = (duration_ns + step_interval_ns - 1) // step_interval_ns
-        count = min(count, steps + 1)
+        limit = min(limit, duration_ns)
+    elapsed = sample_ns - sample_ns[0]
+    # The window rounds up to the first new point at or after its end.
+    count = min(len(current), int(np.searchsorted(elapsed, limit, side="left")) + 1)
+    weights = np.ones((count, 1), dtype=np.float32)
+    if count > 1:
+        weights[:, 0] = 1.0 - elapsed[:count] / elapsed[count - 1]
+    previous = _interpolate(old.times_ns, old.positions, sample_ns[:count])
     output = current.copy()
-    weights = np.linspace(1.0, 0.0, count, dtype=np.float32)[:, None]
-    output[:count] = previous[:count] * weights + current[:count] * (1.0 - weights)
+    output[:count] = previous * weights + current[:count] * (1.0 - weights)
     return output, count
 
 
 @dataclass
 class Chunk:
-    """Parsed input or an adopted, pre-filter control trajectory."""
+    """Parsed input or an adopted, pre-filter control trajectory.
+
+    `times_ns` holds one time per row of `positions`. A parsed timed chunk and
+    every adopted trajectory use absolute Unix nanoseconds; a parsed untimed
+    chunk uses offsets from zero that are anchored when it is adopted.
+    """
 
     positions: np.ndarray
-    interval_ns: int
-    start_ns: int
+    times_ns: np.ndarray
+    timed: bool
     metadata: dict
     takeover_ns: int = 0
     max_lateness_ns: int | None = None
     owner: object = None
 
     @classmethod
-    def from_event(cls, event, time_scale=1.0):
-        """Anchor the first supplied point, then scale only its following intervals."""
+    def from_event(cls, event):
+        """Parse and validate one `actions` input; raise ChunkError on a violation."""
         value, metadata = event["value"], event["metadata"]
-        interval = int(metadata["interval"])
-        origin = metadata.get("action_origin_timestamp_ns")
-        first = (
-            int(origin) + int(metadata.get("action_window_start", 0)) * interval
-            if origin
-            else int(metadata.get("takeover_timestamp_ns") or 0)
-        )
-        # Window selection and takeover were decided upstream on wall time.
-        # Scaling origin/window_start would move that already committed anchor.
-        scaled_interval = scale_interval_ns(interval, time_scale)
-        if (len(value) - 1) * scaled_interval > np.iinfo(np.int64).max:
-            raise ValueError("scaled action horizon exceeds int64 nanoseconds")
+        rows = len(value)
+        if rows == 0:
+            raise ChunkError("no action rows")
+        try:
+            positions = np.asarray(value.flatten(), dtype=np.float32)
+            width = len(value[0])
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ChunkError(f"value is not list<float32> rows: {error}") from None
+        if width == 0 or positions.size != rows * width:
+            raise ChunkError("action rows must be non-empty and of equal length")
+        if "row_timestamps_ns" not in metadata:
+            raise ChunkError("missing row_timestamps_ns")
+        times = np.asarray(metadata["row_timestamps_ns"])
+        if times.ndim != 1:
+            raise ChunkError("row_timestamps_ns must be a list")
+        if len(times) != rows:
+            raise ChunkError(
+                f"row_timestamps_ns has {len(times)} entries for {rows} action rows"
+            )
+        if times.dtype.kind not in "iu":
+            raise ChunkError("row_timestamps_ns must be integers")
+        times = times.astype(np.int64)
+        if times[0] < 0:
+            raise ChunkError("row_timestamps_ns must not be negative")
+        if np.any(np.diff(times) <= 0):
+            raise ChunkError("row_timestamps_ns must be strictly increasing")
+        timed = bool(times[0] > 0)
+        takeover = int(metadata.get("takeover_timestamp_ns") or 0)
+        if takeover and not timed:
+            raise ChunkError("takeover_timestamp_ns requires absolute row_timestamps_ns")
         return cls(
-            value.values.to_numpy().reshape(len(value), len(value[0])),
-            scaled_interval,
-            first,
+            positions.reshape(rows, width),
+            times,
+            timed,
             metadata,
-            int(metadata.get("takeover_timestamp_ns") or first),
+            # Without an explicit takeover a timed chunk is due at its first row.
+            takeover or (int(times[0]) if timed else 0),
             metadata.get("max_lateness_ns"),
             event,
         )
@@ -111,6 +131,7 @@ class TrajectoryScheduler:
         self.active = self.pending = None
         self.attempt_id = None
         self.cursor = self.blend_steps = 0
+        self.blend_duration_ns = self.blend_policy_points = 0
         self.blended_chunk_id = None
 
     def clear(self, metadata):
@@ -118,16 +139,22 @@ class TrajectoryScheduler:
         self.active = self.pending = None
         self.attempt_id = metadata.get("episode_attempt_id")
         self.cursor = self.blend_steps = 0
+        self.blend_duration_ns = self.blend_policy_points = 0
         self.blended_chunk_id = None
+
+    def episode_changed(self, metadata):
+        """Whether Start fenced this chunk off before any trajectory was adopted."""
+        return (
+            self.active is None
+            and self.attempt_id is not None
+            and metadata.get("episode_attempt_id") != self.attempt_id
+        )
 
     def submit(self, chunk):
         """Fence Start's first chunk, then accept task changes from the ordered action stream."""
         metadata = chunk.metadata
         attempt = metadata.get("episode_attempt_id")
-        if (
-            self.active is None and self.attempt_id is not None
-            and attempt != self.attempt_id
-        ):
+        if self.episode_changed(metadata):
             return "episode changed"
         if attempt is not None and attempt != self.attempt_id:
             metadata = {**metadata, "reset": True}
@@ -156,47 +183,47 @@ class TrajectoryScheduler:
             and now_ns > chunk.takeover_ns + chunk.max_lateness_ns
         ):
             return chunk, "late beyond tolerance"
-        if (
-            chunk.start_ns
-            and now_ns > chunk.start_ns + (len(chunk.positions) - 1) * chunk.interval_ns
-        ):
+        if chunk.timed and now_ns > chunk.times_ns[-1]:
             return chunk, "selected window expired"
         return chunk, None
 
-    def adopt(self, chunk, now_ns, step_ns, mode, duration_ns, upsample):
-        """Align raw trajectories, then apply only the selected handoff operation."""
-        offset = max(0, now_ns - chunk.start_ns) if chunk.start_ns else 0
-        current = (
-            _upsample_trajectory(chunk.positions, chunk.interval_ns, step_ns, offset)
-            if upsample or chunk.start_ns
-            else chunk.positions
-        )
-        old, previous = self.active, None
+    def adopt(self, chunk, now_ns, mode, duration_ns, step_ns=None):
+        """Place the chunk on the wall clock, then apply only the selected handoff.
+
+        With `step_ns` the trajectory is resampled on that fixed period from
+        now; without it each remaining row keeps its own time point.
+        """
+        knots = chunk.times_ns if chunk.timed else now_ns + chunk.times_ns
+        if step_ns is None:
+            sample_ns, current = _policy_rows(knots, chunk.positions, now_ns)
+        else:
+            sample_ns, current = _control_grid(knots, chunk.positions, now_ns, step_ns)
+        old = self.active
+        self.blend_steps = 0
         if (
             mode == "blend"
             and old is not None
             and self.cursor < len(old.positions)
             and not chunk.metadata.get("reset")
         ):
-            if chunk.start_ns:
-                old_offset = max(0, now_ns - old.start_ns)
-                if old_offset <= (len(old.positions) - 1) * old.interval_ns:
-                    previous = _upsample_trajectory(
-                        old.positions, old.interval_ns, step_ns, old_offset
-                    )
-            else:
-                previous = old.positions[self.cursor :]
-                if old.interval_ns != step_ns:
-                    previous = _upsample_trajectory(previous, old.interval_ns, step_ns)
-        current, self.blend_steps = _blend_trajectories(
-            previous, current, step_ns, duration_ns
-        )
+            current, self.blend_steps = _blend_trajectories(
+                old, sample_ns, current, duration_ns
+            )
         self.blended_chunk_id = (
             old.metadata.get("chunk_id") if self.blend_steps else None
         )
-        self.active = replace(
-            chunk, positions=current, interval_ns=step_ns, start_ns=now_ns
+        self.blend_duration_ns = (
+            int(sample_ns[self.blend_steps - 1] - now_ns) if self.blend_steps else 0
         )
+        # The chunk's own policy time points inside the blend window, ends included.
+        self.blend_policy_points = (
+            int(np.count_nonzero(
+                (knots >= now_ns) & (knots <= now_ns + self.blend_duration_ns)
+            ))
+            if self.blend_steps
+            else 0
+        )
+        self.active = replace(chunk, positions=current, times_ns=sample_ns, timed=True)
         attempt = chunk.metadata.get("episode_attempt_id")
         if attempt is not None:
             self.attempt_id = attempt
@@ -207,4 +234,4 @@ class TrajectoryScheduler:
         """Next unsent command time, or None while holding the final command."""
         if self.active is None or self.cursor >= len(self.active.positions):
             return None
-        return self.active.start_ns + self.cursor * self.active.interval_ns
+        return int(self.active.times_ns[self.cursor])
