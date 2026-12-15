@@ -1,0 +1,121 @@
+"""Run the executor loop on a simulated clock, without a robot or Dora daemon."""
+
+import asyncio
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+from dora_openarm_actions_executor import main as executor
+from dora_openarm_actions_executor.config import Settings
+
+MS = 1_000_000
+T0 = 1_700_000_000_000_000_000  # An epoch-sized instant: float64 cannot hold it exactly.
+
+
+def actions(values, row_timestamps_ns, width=16, **metadata):
+    """Build one `actions` input whose row i holds `values[i]` in every joint."""
+    return {
+        "value": pa.array(
+            [[float(value)] * width for value in values], type=pa.list_(pa.float32())
+        ),
+        "metadata": {
+            "chunk_id": "new",
+            "row_timestamps_ns": [int(t) for t in row_timestamps_ns],
+            **metadata,
+        },
+    }
+
+
+def command(name, **metadata):
+    """Build one lifecycle `command` input."""
+    return {"value": pa.array([name]), "metadata": metadata}
+
+
+class Run:
+    """Outputs of one simulated run, in send order."""
+
+    def __init__(self, outputs, arrays):
+        """Keep `(name, value, metadata)` and the Arrow array of every output."""
+        self.outputs = outputs
+        self.arrays = arrays
+
+    def named(self, name):
+        """Return `(value, metadata)` of every output with this name."""
+        return [(value, metadata) for output, value, metadata in self.outputs if output == name]
+
+    @property
+    def plans(self):
+        """Every `execution_plan` value; None marks a lifecycle clear."""
+        return [value for value, _ in self.named("execution_plan")]
+
+    def commands(self, arm="right", chunk_id=None):
+        """Return `(send time, first joint)` of this arm's commands."""
+        return [
+            (metadata["timestamp"], value["qpos"][0])
+            for value, metadata in self.named(f"move_position_{arm}")
+            if chunk_id is None or metadata.get("chunk_id") == chunk_id
+        ]
+
+
+def run(monkeypatch, timeline, **settings):
+    """Feed `(time_ns, "command" | "actions", event)` items and run until idle.
+
+    The clock only moves when the executor sleeps or waits for input. A sleep
+    lasts exactly as long as requested unless an input arrives first, so
+    command and arrival times are exact.
+    """
+    now = [T0]
+    outputs, arrays = [], []
+    waiting = sorted(timeline, key=lambda item: item[0])
+    action_queue, command_queue = asyncio.Queue(), asyncio.Queue()
+
+    def deliver():
+        # A lifecycle command clears queued actions, so later inputs wait behind it.
+        while waiting and waiting[0][0] <= now[0] and command_queue.empty():
+            _, kind, event = waiting.pop(0)
+            if kind == "actions":
+                # The Dora reader stamps arrival and keeps only the newest chunk.
+                event["metadata"]["executor_received_timestamp_ns"] = now[0]
+                executor._put_latest(action_queue, event)
+            else:
+                command_queue.put_nowait(event)
+
+    async def next_input(*_):
+        deliver()
+        while command_queue.empty() and action_queue.empty():
+            if not waiting:
+                raise asyncio.CancelledError
+            now[0] = max(now[0], waiting[0][0])
+            deliver()
+        if not command_queue.empty():
+            return "command", command_queue.get_nowait()
+        return "actions", action_queue.get_nowait()
+
+    async def sleep(seconds):
+        wake = now[0] + max(1, round(seconds * 1e9))
+        if waiting and now[0] < waiting[0][0] < wake:
+            wake = waiting[0][0]  # An input wakes the loop at its own arrival time.
+        now[0] = wake
+        deliver()
+
+    class Node:
+        def send_output(self, name, value, metadata):
+            outputs.append((name, value.to_pylist()[0], dict(metadata)))
+            arrays.append((name, value))
+
+    monkeypatch.setattr(executor, "_next_input", next_input)
+    monkeypatch.setattr(executor.time, "time_ns", lambda: now[0])
+    monkeypatch.setattr(executor.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            executor._main_executor(
+                Node(), action_queue, command_queue, Settings(**settings)
+            )
+        )
+    return Run(outputs, arrays)
+
+
+def first_joint(plan):
+    """Return the first joint of every row of a plan's positions."""
+    return np.asarray(plan["positions"])[:, 0]

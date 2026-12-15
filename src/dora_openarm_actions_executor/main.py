@@ -14,10 +14,9 @@
 
 """Node to execute timestamped actions."""
 
-import argparse
 import asyncio
 from collections import deque
-import os
+import sys
 import time
 
 import dora
@@ -25,30 +24,16 @@ import numpy as np
 import pyarrow as pa
 from scipy.signal import sosfiltfilt
 
-from dora_openarm_actions_executor.trajectory import Chunk, TrajectoryScheduler, validate_time_scale
+from dora_openarm_actions_executor import config
+from dora_openarm_actions_executor.trajectory import (
+    Chunk,
+    ChunkError,
+    TrajectoryScheduler,
+)
 
 QPOS_TYPE = pa.struct([("qpos", pa.list_(pa.float32()))])
 START_COMMANDS = {"start"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
-
-
-def _parse_arms(arms):
-    """Parse comma separated arms such as "right,left" and "right, left"."""
-    return [arm.strip() for arm in arms.split(",")]
-
-
-def _nonnegative_float(value):
-    parsed = float(value)
-    if not np.isfinite(parsed) or parsed < 0:
-        raise argparse.ArgumentTypeError("must be finite and non-negative")
-    return parsed
-
-
-def _positive_float(value):
-    parsed = _nonnegative_float(value)
-    if parsed == 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return parsed
 
 
 # Tustin bilinear transform based biquad low-pass filter
@@ -198,48 +183,36 @@ def _zero_phase_commands(positions, lowpass, history):
     return filtered[len(history):].astype(np.float32)
 
 
-async def _main_executor(
-    node,
-    action_queue,
-    command_queue,
-    arms,
-    use_upsample,
-    use_filter,
-    control_hz,
-    blend_duration_ms,
-    mode="blend",
-    filter_mode="causal",
-    filter_cutoff_hz=15.0,
-    filter_q=0.5,
-    one_euro_min_cutoff_hz=1.0,
-    one_euro_beta=0.0,
-    one_euro_d_cutoff_hz=1.0,
-    filter_grippers=True,
-    time_scale=1.0,
-):
-    time_scale = validate_time_scale(time_scale)
+async def _main_executor(node, action_queue, command_queue, settings):
+    arms, mode, filter_mode = settings.arms, settings.mode, settings.filter_mode
+    control_hz, filter_grippers = settings.control_hz, settings.filter_grippers
+    use_upsample = settings.upsample
+    use_filter = filter_mode != "off"
     if not use_upsample and use_filter:
         print("Warning: filter requires upsample; disabling filter.", flush=True)
         use_filter = False
     filter_settings = (
-        f"min_cutoff_hz={one_euro_min_cutoff_hz}, beta={one_euro_beta}, "
-        f"d_cutoff_hz={one_euro_d_cutoff_hz}"
+        f"min_cutoff_hz={settings.one_euro_min_cutoff_hz}, beta={settings.one_euro_beta}, "
+        f"d_cutoff_hz={settings.one_euro_d_cutoff_hz}"
         if filter_mode == "one-euro"
-        else f"filter_cutoff_hz={filter_cutoff_hz}, filter_q={filter_q}"
+        else f"filter_cutoff_hz={settings.filter_cutoff_hz}, filter_q={settings.filter_q}"
     )
     print(
-        f"actions-executor mode={mode}, blend_duration_ms={blend_duration_ms}, time_scale={time_scale}, "
-        f"filter={filter_mode if use_filter else 'off'}, "
+        f"actions-executor mode={mode}, blend_duration_ms={settings.blend_duration_ms}, "
+        f"upsample={use_upsample}, filter={filter_mode if use_filter else 'off'}, "
         f"{filter_settings}, filter_grippers={filter_grippers}",
         flush=True,
     )
-    duration_ns = None if blend_duration_ms is None else round(blend_duration_ms * 1e6)
+    duration_ns = (
+        None
+        if settings.blend_duration_ms is None
+        else round(settings.blend_duration_ms * 1e6)
+    )
     control_interval = int(1e9 / control_hz)
     scheduler = TrajectoryScheduler()
     enabled = False
     lowpass = plan = None
     filter_history = filtered_positions = None
-    publish_plan = False
 
     def send_plan(value, attempt_id=None):
         if attempt_id is None:
@@ -251,39 +224,31 @@ async def _main_executor(
         )
         node.send_output("execution_plan", pa.array([value]), metadata)
 
-    def feedback(metadata, status="adopted", reason=None):
-        # A rejection still acknowledges the sample, even with no adopted plan yet.
-        nonlocal plan
-        value = dict(plan) if plan is not None else {"chunk_id": "", "positions": []}
-        value["sample_chunk_id"] = metadata.get("chunk_id")
-        for key in ("execution_status", "feedback_timestamp_ns", "completed_timestamp_ns", "rejection_reason"):
-            value.pop(key, None)
-        if metadata.get("inference_mode") == "stop-and-go":
-            value["execution_status"] = status
-            value["feedback_timestamp_ns"] = time.time_ns()
-            if status == "completed":
-                value["completed_timestamp_ns"] = value["feedback_timestamp_ns"]
-            if reason is not None:
-                value["rejection_reason"] = reason
-        for source, target in (
-            ("executor_received_timestamp_ns", "received_timestamp_ns"),
-            ("inference_started_timestamp_ns", "inference_started_timestamp_ns"),
-        ):
-            value.pop(target, None)
-            if source in metadata:
-                value[target] = metadata[source]
+    def receipt(metadata, status, reason=None):
+        # Every receipt repeats the plan being executed; a rejection still
+        # acknowledges the sample, even with no adopted plan yet. Keys that do
+        # not apply are left out, so Arrow never sees a None inside the struct.
+        value = (
+            dict(plan)
+            if plan is not None
+            else {"chunk_id": "", "positions": [], "row_timestamps_ns": []}
+        )
+        value["sample_chunk_id"] = metadata.get("chunk_id", "")
+        value["execution_status"] = status
+        value["feedback_timestamp_ns"] = time.time_ns()
+        if status == "completed":
+            value["completed_timestamp_ns"] = value["feedback_timestamp_ns"]
+        if reason is not None:
+            value["rejection_reason"] = reason
+        if "executor_received_timestamp_ns" in metadata:
+            value["received_timestamp_ns"] = metadata["executor_received_timestamp_ns"]
         send_plan(value, metadata.get("episode_attempt_id")
                   if metadata.get("inference_mode") == "stop-and-go" else None)
-        if plan is not None:
-            plan = value
 
-    def reject(chunk, reason):
-        print(f"Dropped chunk={chunk.metadata.get('chunk_id')}: {reason}", flush=True)
-        if reason != "episode changed" and (
-            "based_on_chunk_id" in chunk.metadata
-            or chunk.metadata.get("inference_mode") == "stop-and-go"
-        ):
-            feedback(chunk.metadata, "rejected", reason)
+    def reject(metadata, reason):
+        print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
+        if reason != "episode changed":
+            receipt(metadata, "rejected", reason)
 
     while True:
         if (
@@ -302,31 +267,48 @@ async def _main_executor(
                     if plan is not None:
                         send_plan(None)
                     plan = None
-                    publish_plan = False
                 continue
             if not enabled:
                 continue
-            chunk = Chunk.from_event(event, time_scale=time_scale)
-            reason = scheduler.submit(chunk)
-            if reason:
-                reject(chunk, reason)
+            try:
+                chunk = Chunk.from_event(event)
+            except ChunkError as error:
+                metadata = event["metadata"]
+                reject(
+                    metadata,
+                    "episode changed"
+                    if scheduler.episode_changed(metadata)
+                    else f"invalid chunk: {error}",
+                )
+            else:
+                reason = scheduler.submit(chunk)
+                if reason:
+                    reject(chunk.metadata, reason)
 
         now_ns = time.time_ns()
         chunk, reason = scheduler.take(now_ns)
         if reason:
-            reject(chunk, reason)
+            reject(chunk.metadata, reason)
         elif chunk is not None:
-            step_ns = control_interval if use_upsample else chunk.interval_ns
-            scheduler.adopt(chunk, now_ns, step_ns, mode, duration_ns, use_upsample)
+            scheduler.adopt(
+                chunk, now_ns, mode, duration_ns, control_interval if use_upsample else None
+            )
             if use_filter and lowpass is None:
                 if filter_mode == "one-euro":
                     lowpass = OneEuroLowpass(
-                        control_hz, one_euro_min_cutoff_hz, one_euro_beta, one_euro_d_cutoff_hz
+                        control_hz,
+                        settings.one_euro_min_cutoff_hz,
+                        settings.one_euro_beta,
+                        settings.one_euro_d_cutoff_hz,
                     )
                 else:
-                    lowpass = BiquadLowpass(fs=control_hz, fc=filter_cutoff_hz, Q=filter_q)
+                    lowpass = BiquadLowpass(
+                        fs=control_hz, fc=settings.filter_cutoff_hz, Q=settings.filter_q
+                    )
                 if filter_mode == "zero-phase":
-                    filter_history = deque(maxlen=max(9, int(3 * control_hz / filter_cutoff_hz)))
+                    filter_history = deque(
+                        maxlen=max(9, int(3 * control_hz / settings.filter_cutoff_hz))
+                    )
             if chunk.metadata.get("reset") and lowpass is not None:
                 lowpass.reset_state(scheduler.active.positions[0])
                 if filter_history is not None:
@@ -335,29 +317,13 @@ async def _main_executor(
                 filtered_positions = _zero_phase_commands(
                     scheduler.active.positions, lowpass, filter_history
                 )
-            publish_plan = (
-                plan is not None or "based_on_chunk_id" in chunk.metadata
-                or chunk.metadata.get("inference_mode") == "stop-and-go"
-            )
             command_metadata = {}
-            if time_scale != 1.0:
-                command_metadata.update(
-                    action_time_scale=time_scale,
-                    action_input_interval_ns=int(chunk.metadata["interval"]),
-                    action_effective_interval_ns=chunk.interval_ns,
-                )
             chunk_id = chunk.metadata.get("chunk_id")
             if chunk_id is not None:
-                blend_ns = max(0, scheduler.blend_steps - 1) * step_ns
-                policy_interval = chunk.interval_ns
                 command_metadata.update(
                     chunk_id=chunk_id,
-                    blend_duration_ns=blend_ns,
-                    blend_policy_points=(
-                        1 + (blend_ns + policy_interval - 1) // policy_interval
-                        if scheduler.blend_steps
-                        else 0
-                    ),
+                    blend_duration_ns=scheduler.blend_duration_ns,
+                    blend_policy_points=scheduler.blend_policy_points,
                 )
                 if "executor_received_timestamp_ns" in chunk.metadata:
                     command_metadata["executor_received_timestamp_ns"] = chunk.metadata[
@@ -367,18 +333,16 @@ async def _main_executor(
         next_ns = scheduler.next_timestamp_ns
         if next_ns is not None and now_ns >= next_ns:
             active, i_step = scheduler.active, scheduler.cursor
-            if i_step == 0 and publish_plan:
+            if i_step == 0:
+                row_timestamps_ns = active.times_ns.tolist()
                 plan = {
                     "chunk_id": active.metadata.get("chunk_id", ""),
-                    "start_timestamp_ns": active.start_ns,
-                    "interval_ns": active.interval_ns,
+                    "start_timestamp_ns": row_timestamps_ns[0],
+                    "row_timestamps_ns": row_timestamps_ns,
                     # RTC consumes pre-filter targets; filtering the prior again causes drift.
                     "positions": active.positions.tolist(),
-                    **{key: command_metadata[key] for key in (
-                        "action_time_scale", "action_input_interval_ns", "action_effective_interval_ns"
-                    ) if key in command_metadata},
                 }
-                feedback(active.metadata)
+                receipt(active.metadata, "adopted")
             position = active.positions[i_step]
             if lowpass is not None:
                 if filter_mode == "zero-phase":
@@ -408,7 +372,7 @@ async def _main_executor(
                     and active.metadata.get("inference_mode") == "stop-and-go"):
                 # Both arms' final commands have been sent. Hold those targets until
                 # the next chunk; this is not a physical joint-settling acknowledgement.
-                feedback(active.metadata, "completed")
+                receipt(active.metadata, "completed")
 
         deadlines = []
         if scheduler.next_timestamp_ns is not None:
@@ -436,45 +400,12 @@ async def _main_dora(node, action_queue, command_queue, executor_task):
     executor_task.cancel()
 
 
-async def _main_async(
-    arms,
-    use_upsample,
-    use_filter,
-    control_hz,
-    blend_duration_ms,
-    mode="blend",
-    filter_mode="causal",
-    filter_cutoff_hz=15.0,
-    filter_q=0.5,
-    one_euro_min_cutoff_hz=1.0,
-    one_euro_beta=0.0,
-    one_euro_d_cutoff_hz=1.0,
-    filter_grippers=True,
-    time_scale=1.0,
-):
+async def _main_async(settings):
     node = dora.Node()
     action_queue = asyncio.Queue(maxsize=1)
     command_queue = asyncio.Queue(maxsize=1)
     executor_task = asyncio.create_task(
-        _main_executor(
-            node,
-            action_queue,
-            command_queue,
-            arms,
-            use_upsample,
-            use_filter,
-            control_hz,
-            blend_duration_ms,
-            mode,
-            filter_mode,
-            filter_cutoff_hz,
-            filter_q,
-            one_euro_min_cutoff_hz,
-            one_euro_beta,
-            one_euro_d_cutoff_hz,
-            filter_grippers,
-            time_scale,
-        )
+        _main_executor(node, action_queue, command_queue, settings)
     )
     dora_task = asyncio.create_task(
         _main_dora(node, action_queue, command_queue, executor_task)
@@ -488,119 +419,17 @@ async def _main_async(
 
 
 def main():
-    """Execute timestamped actions."""
-    parser = argparse.ArgumentParser(description="Execute timestamped actions")
-    parser.add_argument(
-        "--arms",
-        default=os.getenv("ARMS", "right,left"),
-        help=(
-            "The used arms: 'right,left' (default), 'right' or 'left'. "
-            "Spaces around arms are ignored"
-        ),
-        type=_parse_arms,
-    )
-    parser.add_argument(
-        "--upsample",
-        action="store_true",
-        help="Whether to upsample the actions using shape-preserving PCHIP",
-    )
-    parser.add_argument(
-        "--filter",
-        action="store_true",
-        help="Whether to apply low-pass filter to the upsampled actions (only works if `upsample` is set)",
-    )
-    parser.add_argument(
-        "--filter-grippers",
-        action=argparse.BooleanOptionalAction,
-        default=os.getenv("ACTION_FILTER_GRIPPERS", "true").strip().lower()
-        in ("1", "true", "yes", "on"),
-        help="filter grippers too; --no-filter-grippers keeps their pre-filter targets (default: enabled)",
-    )
-    parser.add_argument(
-        "--filter-mode",
-        choices=("causal", "zero-phase", "one-euro"),
-        default=os.getenv("ACTION_FILTER_MODE", "causal"),
-        help="with --filter: causal/zero-phase biquad, or adaptive one-euro",
-    )
-    parser.add_argument(
-        "--filter-cutoff-hz",
-        type=_positive_float,
-        default=os.getenv("ACTION_FILTER_CUTOFF_HZ", "15"),
-        help="biquad cutoff parameter in Hz; ignores action cutoff_hz metadata (default: 15)",
-    )
-    parser.add_argument(
-        "--filter-q",
-        type=_positive_float,
-        default=os.getenv("ACTION_FILTER_Q", "0.5"),
-        help="biquad Q factor (default: 0.5)",
-    )
-    parser.add_argument(
-        "--one-euro-min-cutoff-hz",
-        type=_positive_float,
-        default=os.getenv("ACTION_ONE_EURO_MIN_CUTOFF_HZ", "1"),
-        help="One Euro base cutoff (Hz, default: 1)",
-    )
-    parser.add_argument(
-        "--one-euro-beta",
-        type=_nonnegative_float,
-        default=os.getenv("ACTION_ONE_EURO_BETA", "0"),
-        help="One Euro speed coefficient; zero disables adaptation (default: 0)",
-    )
-    parser.add_argument(
-        "--one-euro-d-cutoff-hz",
-        type=_positive_float,
-        default=os.getenv("ACTION_ONE_EURO_D_CUTOFF_HZ", "1"),
-        help="One Euro derivative cutoff (Hz, default: 1)",
-    )
-    parser.add_argument(
-        "--control-hz",
-        default=250.0,
-        type=_positive_float,
-        help="motor control frequency (Hz)",
-    )
-    parser.add_argument(
-        "--time-scale",
-        type=_positive_float,
-        default=os.getenv("ACTION_TIME_SCALE", "1.0"),
-        help="multiply policy action intervals: 2 = half speed, 0.5 = double speed; output control rate stays fixed with --upsample",
-    )
-    parser.add_argument(
-        "--blend-duration-ms",
-        default=os.getenv("ACTION_BLEND_DURATION_MS"),
-        type=_nonnegative_float,
-        help="handoff duration in milliseconds (unset: full overlap; 0: no blend)",
-    )
-
-    parser.add_argument(
-        "--mode",
-        choices=("blend", "switch"),
-        default=os.getenv("ACTION_EXECUTION_MODE", "blend"),
-        help="handoff operation; both modes honor optional action target timestamps",
-    )
-
-    args = parser.parse_args()
-    if (args.filter and args.upsample and args.filter_mode != "one-euro"
-            and args.filter_cutoff_hz >= args.control_hz / 2):
-        parser.error("--filter-cutoff-hz must be less than half --control-hz")
-
-    asyncio.run(
-        _main_async(
-            args.arms,
-            use_upsample=args.upsample,
-            use_filter=args.filter,
-            control_hz=args.control_hz,
-            blend_duration_ms=args.blend_duration_ms,
-            mode=args.mode,
-            filter_mode=args.filter_mode,
-            filter_cutoff_hz=args.filter_cutoff_hz,
-            filter_q=args.filter_q,
-            one_euro_min_cutoff_hz=args.one_euro_min_cutoff_hz,
-            one_euro_beta=args.one_euro_beta,
-            one_euro_d_cutoff_hz=args.one_euro_d_cutoff_hz,
-            filter_grippers=args.filter_grippers,
-            time_scale=args.time_scale,
+    """Execute timestamped actions, configured by the `EXECUTOR` environment variable."""
+    if sys.argv[1:]:
+        raise SystemExit(
+            "dora-openarm-actions-executor takes no command-line arguments; "
+            f"put its settings in the {config.ENV_VAR} environment variable"
         )
-    )
+    try:
+        settings = config.load()
+    except config.ConfigError as error:
+        raise SystemExit(str(error)) from None
+    asyncio.run(_main_async(settings))
 
 
 if __name__ == "__main__":

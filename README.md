@@ -7,13 +7,15 @@ A [Dora](https://dora-rs.ai/) node that executes joint-position action chunks fo
 ```yaml
 - id: actions-executor
   path: dora-openarm-actions-executor
-  args: "--upsample --filter --control-hz 250 --blend-duration-ms 100"
   inputs:
     actions: policy-server/actions
     command: evaluation-ui/arm_command
   outputs:
     - move_position_right
     - move_position_left
+    - execution_plan
+  env:
+    EXECUTOR: '{"upsample": true, "filter_mode": "causal", "blend_duration_ms": 100}'
 ```
 
 The executor starts disabled. Send `start` to enable output;
@@ -21,12 +23,72 @@ The executor starts disabled. Send `start` to enable output;
 trajectory, filter, and provenance state. These commands do not disable motors:
 wire the arm/driver lifecycle separately.
 
-`actions` is an Arrow `list<float32>` array of shape `[T, D]`: 8 values per
-arm (7 joints and a gripper), right arm then left for bimanual input. Metadata
-requires `interval` in nanoseconds between policy points; optional fields are
-`reset` and `chunk_id`. Legacy `cutoff_hz` metadata is ignored: filter settings
-belong to this executor. Each arm output is a
-length-one struct `[{"qpos": [...]}]` containing `list<float32>`.
+## Settings
+
+All settings come from one environment variable, `EXECUTOR`: a JSON object
+(unset or empty means `{}`). It is validated once at startup; an unknown key, a
+wrong type or an out-of-range value stops the node with an error that names
+`EXECUTOR` and the key. There are no command-line options and no per-key
+environment variables. Restart the executor to change a setting.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `arms` | `["right", "left"]` | Active arms (`"right"`, `"left"`). |
+| `upsample` | `false` | Resample each chunk with PCHIP on the fixed `control_hz` grid. |
+| `control_hz` | `250` | Command rate of the upsampled grid, and the filter sampling rate. Positive. |
+| `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it. |
+| `blend_duration_ms` | `null` | Blend length. `null` blends the whole overlap; `0` disables blending. |
+| `filter_mode` | `"causal"` | `"off"`, `"causal"` or `"zero-phase"` biquad, or adaptive `"one-euro"`. Filtering needs `upsample`; without it the executor warns and runs unfiltered. |
+| `filter_cutoff_hz` | `15` | Biquad cutoff. Positive, and below half `control_hz` when a biquad is active. |
+| `filter_q` | `0.5` | Biquad Q factor, shared by the two biquad modes. Positive. |
+| `filter_grippers` | `true` | Filter grippers too; `false` keeps their pre-filter targets. |
+| `one_euro_min_cutoff_hz` | `1` | One Euro base cutoff (Hz). Positive. |
+| `one_euro_beta` | `0` | One Euro speed coefficient; zero is fixed-cutoff first-order smoothing. Non-negative. |
+| `one_euro_d_cutoff_hz` | `1` | One Euro cutoff of the derivative estimate (Hz). Positive. |
+
+There is no time-scale setting. A policy node that wants slower or faster
+playback spaces its `row_timestamps_ns` accordingly.
+
+## `actions` input
+
+The value is an Arrow `list<float32>` array of shape `[T, D]`: 8 values per arm
+(7 joints and a gripper), right arm then left for bimanual input.
+
+| Metadata | Use |
+| --- | --- |
+| `row_timestamps_ns` | Required. One integer per row, strictly increasing. |
+| `takeover_timestamp_ns` | Optional, only with absolute time points: when the chunk takes over. |
+| `max_lateness_ns` | Optional bound on how late after its takeover a chunk may still be adopted. |
+| `chunk_id` | Optional identifier, repeated on commands and receipts. |
+| `based_on_chunk_id` | Optional dependency: the chunk is rejected unless that plan is still active (`""` when none is). |
+| `episode_attempt_id` | Optional episode fence, see [Episodes](#episodes). |
+| `reset` | Optional. `true` discards the old trajectory without blending and resets the filter. |
+| `inference_mode` | `"stop-and-go"` adds a `completed` receipt, see [Receipts](#execution_plan-output). |
+
+`action_window_start`, `interval`, `execution_interval_ns` and
+`action_time_scale` may be present for recorders; the executor ignores them, as
+it does legacy `cutoff_hz`.
+
+`row_timestamps_ns` has two forms, told apart by its first entry:
+
+- **Absolute** (first entry > 0): Unix-epoch nanoseconds on this machine's clock
+  for each row. With `takeover_timestamp_ns` the chunk waits, while the current
+  trajectory continues, and takes over at that instant. Without it the chunk
+  takes over on receipt, or at its first row's time when that is still ahead.
+  Rows already in the past are skipped; the rest keep their times. A takeover
+  earlier than the first row holds the first row's pose until its time.
+- **Untimed** (first entry == 0): offsets from zero. The chunk is played from its
+  first row as soon as it is taken, row `i` at `adopt time + row_timestamps_ns[i]`.
+
+A chunk is rejected, without interrupting the current trajectory, when it is
+
+- `invalid chunk: …`: no rows, rows of unequal length, missing time points, a
+  count other than one per row, non-integer, negative or not strictly increasing
+  time points, or a takeover on an untimed chunk;
+- `execution plan changed`: `based_on_chunk_id` is not the active plan;
+- `late beyond tolerance`: taken more than `max_lateness_ns` after its takeover;
+- `selected window expired`: its last time point is already in the past;
+- `episode changed`: it belongs to another episode than the one just started.
 
 ## Execution
 
@@ -34,201 +96,138 @@ The reader and executor run separately. Action and command queues each retain
 only their newest pending input, and command processing takes priority.
 
 ```text
-new chunk -> scale point intervals -> wait/align when target times are supplied -> PCHIP as needed
+new chunk -> validate -> wait for its takeover -> place rows on the wall clock
           -> blend or switch -> optional low-pass -> split arms and send
 ```
 
-PCHIP is rebuilt for each chunk, preserves per-joint shape, and does not force
-endpoint velocities to zero. The fixed-period grid covers the horizon; its last
-sample holds the exact final pose without extrapolation. Already sent points
-are not replayed. The optional biquad defaults to `Q=0.5` to reduce ringing compared
-with `0.707`, with a slower response at the same frequency parameter.
-Interpolation guarantees apply before blending/filtering, not to physical motion.
+The row time points are the independent variable; rows need not be equally
+spaced.
 
-Ordinary handoffs retain filter state. `reset=true` discards the old remainder
-and initializes the filter at the new first pose. Biquad coefficients are computed
-from the executor's cutoff, Q and control rate. CLI options override environment
-defaults; restart the executor to change them. Start/Stop resets filter state,
-not configuration.
+With `upsample`, PCHIP is rebuilt for each chunk with the row times as knots and
+sampled every `1 / control_hz` from the moment of adoption. It preserves
+per-joint shape and does not force endpoint velocities to zero. The last sample
+holds the exact final pose without extrapolation, at most one period after the
+last time point. Interpolation guarantees apply before blending/filtering, not
+to physical motion.
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `--mode` / `ACTION_EXECUTION_MODE` | `blend` | `blend` mixes trajectories; `switch` directly replaces them. Both support target times. |
-| `--arms` / `ARMS` | `right,left` | Active arms. |
-| `--upsample` | Off | PCHIP on the control-rate grid; adds a SciPy dependency. |
-| `--filter` | Off | Filter after blend; requires upsampling. |
-| `--[no-]filter-grippers` / `ACTION_FILTER_GRIPPERS` | `true` | Include grippers in final filtering; false preserves their post-upsampling/blend targets. |
-| `--filter-mode` / `ACTION_FILTER_MODE` | `causal` | `causal` or `zero-phase` biquad, or adaptive `one-euro`. |
-| `--filter-cutoff-hz` / `ACTION_FILTER_CUTOFF_HZ` | `15` | Positive, finite biquad frequency parameter; below half `control-hz` when filtering. |
-| `--filter-q` / `ACTION_FILTER_Q` | `0.5` | Positive, finite biquad Q factor, shared by the two biquad modes. |
-| `--one-euro-min-cutoff-hz` / `ACTION_ONE_EURO_MIN_CUTOFF_HZ` | `1` | Positive, finite One Euro base cutoff (Hz). |
-| `--one-euro-beta` / `ACTION_ONE_EURO_BETA` | `0` | Nonnegative, finite speed coefficient; zero means fixed-cutoff first-order smoothing. |
-| `--one-euro-d-cutoff-hz` / `ACTION_ONE_EURO_D_CUTOFF_HZ` | `1` | Positive, finite cutoff for the derivative estimate (Hz). |
-| `--control-hz` | `250` | Target output rate while a trajectory has pending points. |
-| `--time-scale` / `ACTION_TIME_SCALE` | `1.0` | Positive finite multiplier on policy-point intervals: `2` slows playback to about half speed; `0.5` doubles it. |
-| `--blend-duration-ms` / `ACTION_BLEND_DURATION_MS` | Unset | Blend full overlap; `0` disables blend. |
+Without `upsample`, one point is commanded at adoption (the chunk's value at
+that instant, which is its first row for an untimed chunk) and then each
+remaining row at its own time point.
 
-### Action time scaling
+Already sent points are not replayed. Scheduling uses wall time and is not hard
+real-time.
 
-The executor uses `effective_interval = round(input_interval * time_scale)` in
-nanoseconds. At 30 Hz, `2.0` changes the point spacing from about 33.3 ms to
-66.7 ms; `0.5` changes it to about 16.7 ms. Original input target coordinates,
-including grippers, remain unchanged. A single-point chunk still emits immediately once.
+### Blending
 
-With `--upsample`, PCHIP samples the stretched/compressed trajectory on the same
-`--control-hz` grid; 250 Hz output does not become 125 Hz when scaling by two.
-Without upsampling, the output period itself becomes the scaled policy interval.
-The final control tick can round the duration up by less than one control period.
-Very short scaled intervals can place intermediate policy knots between output
-ticks; the output remains sampled at the configured control rate.
-Filters retain their configured control frequency. Model inference cadence,
-driver motion limits and a fixed `--blend-duration-ms` cap are unchanged; the
-default full-overlap blend uses the actual remaining trajectories.
+In `blend` mode the head of the new trajectory is mixed with the old one. The old
+trajectory is read **by time**: it is interpolated at each new command time, never
+paired by index. The old weight falls linearly in time from 1 at adoption to 0 at
+the end of the window. The window is `blend_duration_ms`, clipped to what remains
+of the old trajectory, and rounded up to the next command point of the new
+trajectory. Both trajectories are pre-filter; filtering is applied once, after
+mixing. `reset=true`, a finished old trajectory, and `blend_duration_ms: 0` all
+mean no blending.
 
-In a workspace experiment:
+### Filtering
 
-```yaml
-launch:
-  env:
-    action_time_scale: '2.0' # Twice the playback duration; 1.0 restores normal speed.
-```
+Ordinary handoffs retain filter state. `reset=true` initializes the filter at the
+new first pose; Start/Stop clears it. Biquad coefficients are computed from the
+executor's cutoff, Q and control rate; the default `Q=0.5` reduces ringing
+compared with `0.707`, with a slower response at the same cutoff.
 
-CLI overrides the environment. Restart the executor/dataflow after editing the
-value; this option does not retime an already running process or active plan.
-Stop-and-go completion follows the last scaled command, so the next inference
-waits for that longer/shorter dispatch duration.
-
-For timestamped chunks, the **first supplied point's original target time** and
-`takeover_timestamp_ns` remain fixed. Only intervals after that first point are
-scaled. In particular, `action_origin_timestamp_ns + action_window_start *
-input_interval` is computed before scaling. Lateness limits remain wall-clock
-durations; expiry uses the scaled horizon, and late arrivals sample the scaled
-trajectory. The old adopted remainder is never scaled a second time during blend.
-Execution-plan feedback reports the actual post-resampling interval and positions.
-This preserves transport timing semantics; it does not retime the model's own
-action/video horizon or RTC prefix/ramp algorithm. RTC task quality under time
-scaling needs separate evaluation.
-
-### Filtering and blending
-
-`--no-filter-grippers` applies to all three filter modes. It bypasses final
+`filter_grippers: false` applies to every filter mode. It bypasses final
 filtering for index 7 of each 8-value arm block (7 and 15 for bimanual input).
-Upsampling, blend and pre-filter RTC feedback remain unchanged. In experiment
-YAML, set `launch.env.action_filter_grippers: "false"` and restart the executor.
-
-Blend duration rounds up to an execution period and is clipped by available
-overlap. Without upsampling, the execution period is the policy interval.
-The old `--blend-max-steps` / `ACTION_BLEND_MAX_STEPS` options are removed:
-`N` policy points formerly spanned `(N - 1) * interval`, so four points at
-30 Hz correspond to about 100 ms. Blending now follows interpolation, so the
-numerical path is different.
+Upsampling, blending and the published plan are unchanged.
 
 `zero-phase` runs SciPy `sosfiltfilt` on the already available control-rate chunk,
 preceded by up to three cutoff periods of previously sent **raw** targets. It does
 not wait for future observations. Output is filtered only once, after handoff/blend;
-history and RTC feedback never contain filtered outputs. Start/Stop/reset clear
-the filter context. Forward-backward filtering squares the magnitude response,
-so the same `--filter-cutoff-hz` is not an identical smoothing strength to `causal`.
-Finite chunk boundaries and replanning can still introduce command discontinuities;
-zero phase within a chunk is not a guarantee of seamless real-world handoffs.
-Recorded-chunk replay showed larger handoff jumps in `zero-phase`; use `causal`
-as the baseline when evaluating the pre-filter feedback fix.
+history and the published plan never contain filtered outputs. Forward-backward
+filtering squares the magnitude response, so the same `filter_cutoff_hz` is not an
+identical smoothing strength to `causal`. Finite chunk boundaries and replanning
+can still introduce command discontinuities. Recorded-chunk replay showed larger
+handoff jumps in `zero-phase`; use `causal` as the baseline.
 
 `one-euro` follows the [author's reference algorithm](https://gery.casiez.net/1euro/)
 independently for each joint: `cutoff = min_cutoff + beta * abs(filtered_speed)`.
-It uses the fixed `control_hz` grid, not policy inference frequency or wall-clock
-jitter. It updates only on emitted points, carries state across handoffs, and
-clears both position and derivative state on reset. RTC feedback stays pre-filter.
-Biquad cutoff/Q do not apply in this mode; One Euro is not combined with zero-phase.
-Beta depends on position units, so tuning for radians need not fit gripper units.
-For a workspace experiment, an initial trial configuration is:
+It uses the fixed `control_hz` grid, updates only on emitted points, carries state
+across handoffs, and clears both position and derivative state on reset. Biquad
+cutoff/Q do not apply in this mode. Beta depends on position units, so tuning for
+radians need not fit gripper units. A trial configuration, not a tuning guarantee:
 
-```yaml
-launch:
-  env:
-    action_filter_mode: one-euro
-    action_one_euro_min_cutoff_hz: 5.0
-    action_one_euro_beta: 0.5
-    action_one_euro_d_cutoff_hz: 1.0
+```json
+{"upsample": true, "filter_mode": "one-euro", "one_euro_min_cutoff_hz": 5.0,
+ "one_euro_beta": 0.5, "one_euro_d_cutoff_hz": 1.0}
 ```
 
-These are trial values, not robot tuning guarantees. Restart the executor after
-changing them. Existing `--filter` / `--upsample` switches must remain enabled.
+## `execution_plan` output
 
-## Target Times and Feedback
+The executor publishes a receipt for **every** chunk it adopts or rejects, so wire
+this output to the policy node. Each message is one struct; keys that do not apply
+are absent rather than null.
 
-Without target times, both modes adopt immediately from the first supplied point.
-With `action_origin_timestamp_ns`, the first point is at
-`origin + action_window_start * interval`. `takeover_timestamp_ns` optionally
-specifies when adoption starts; alone it specifies the first point's target time.
-Zero/missing times mean immediate execution. Generation/ordinary timestamps are
-not action targets. Early chunks wait while the current trajectory continues;
-late chunks skip expired points. `max_lateness_ns` optionally bounds lateness,
-and entirely expired windows are rejected without interrupting the old trajectory.
+| Key | Type | Present | Meaning |
+| --- | --- | --- | --- |
+| `chunk_id` | string | always | Plan currently being executed; `""` if none yet. |
+| `positions` | list of list of float | always | That plan's post-blend, **pre-filter** targets; empty if none yet. |
+| `row_timestamps_ns` | list of int | always | Absolute Unix-ns command time of each row of `positions`. |
+| `start_timestamp_ns` | int | with a plan | First entry of `row_timestamps_ns`. |
+| `sample_chunk_id` | string | always | The chunk this message is a receipt for (`""` if it had no `chunk_id`). |
+| `execution_status` | string | always | `adopted`, `rejected` or `completed`. |
+| `feedback_timestamp_ns` | int | always | When the receipt was produced. |
+| `received_timestamp_ns` | int | always in a dataflow | When the executor received the sample chunk. |
+| `rejection_reason` | string | `rejected` | One of the reasons listed above. |
+| `completed_timestamp_ns` | int | `completed` | Equal to `feedback_timestamp_ns`. |
 
-Timed blending samples both pre-filter trajectories on the same control grid.
-Weights start at the actual handoff and use the existing blend duration. Filtering
-is applied once, after mixing. `reset=true` prevents mixing with the old trajectory.
+- `adopted` is sent with the first command of the adopted trajectory.
+- `rejected` repeats the plan that stays active. An `episode changed` rejection
+  sends nothing.
+- `completed` is sent only for `inference_mode: stop-and-go` chunks, exactly once,
+  after the final command has gone to every configured arm. The executor then
+  holds the last target until another chunk arrives. Completion describes command
+  dispatch, not physical settling. Stop/intervene/quit never report a partially
+  executed chunk as completed.
+- Start/Stop sends one null struct when a plan was published, clearing it.
 
-`based_on_chunk_id` declares a dependency on the active plan (empty for bootstrap)
-and enables `execution_plan` feedback. Add that output to the dataflow and connect
-it to the policy node. Both modes publish the post-blend, **pre-filter** plan on adoption and
-acknowledge rejected dependent samples; no per-tick progress messages are sent.
-Start/Stop clear feedback. This is a target plan, not the driver's limited command
-or physical joint motion. Feeding filtered output back into another filter is avoided.
-Legacy streams require neither a dependency field nor an `execution_plan` output.
-RTC is model-side; its predictions may use either executor mode.
+No per-tick progress is sent. The plan is a target, not the driver's limited
+command or physical joint motion; it stays pre-filter so that a policy feeding it
+back (RTC) is not filtered twice. The message metadata carries
+`episode_attempt_id` when one is known.
 
-For synchronous stop-and-go, action metadata `inference_mode: stop-and-go` also
-enables `execution_plan` feedback without `based_on_chunk_id`. Feedback carries
-`execution_status` (`adopted`, `completed`, or `rejected`), `sample_chunk_id`, and
-`feedback_timestamp_ns`. The executor emits `completed` exactly once after the
-final command has been sent to every configured arm, adding
-`completed_timestamp_ns`. It then holds the last target until another chunk
-arrives; it does not issue a motor Stop command per chunk. Completion describes
-command dispatch, not physical settling or attainment of the unfiltered endpoint.
-Rejected samples include `rejection_reason`. Stop/intervene/quit clears the plan
-without reporting a partially executed chunk as completed.
+## Episodes
 
 After Start, the first action must match the attempt supplied by that command.
 Once a trajectory is active, an action with a new attempt ID is an in-place task
 switch: it replaces pending work and is treated as a reset chunk. The active
-trajectory continues until the new chunk is due. Feedback uses the adopted chunk's
+trajectory continues until the new chunk is due. Receipts use the adopted chunk's
 attempt ID. This assumes one ordered policy output source whose transport discards
 old-generation results; no extra task-control input is required.
 
-## Metadata
+## Command outputs
 
-Outputs always carry a wall-clock nanosecond `timestamp`. With input `chunk_id`,
-they also carry that ID, `executor_received_timestamp_ns`, and the actual
-nominal `blend_duration_ns`. `blended_chunk_id` identifies the immediately
-preceding chunk during the explicit blend window, including its endpoints.
-The legacy `blend_policy_points` remains a rounded policy-span equivalent, not
-a count of mixed control points. Recorders must explicitly support
-`blend_duration_ns` to persist it; arbitrary input metadata is not forwarded.
-These fields describe published commands, not driver acceptance, actual motion,
-or complete historical blend weights.
-
-For non-unit time scaling, command metadata and execution-plan feedback also
-carry `action_time_scale`, `action_input_interval_ns`, and
-`action_effective_interval_ns`. The latter two describe policy-point spacing;
-the plan's `interval_ns` remains the actual control-point spacing. At scale 1.0
-these additional fields are omitted. Recorders with a fixed metadata whitelist
-need explicit support to persist them; workspace experiment archives retain the
-configured `action_time_scale` independently.
+Each arm output is a length-one struct `[{"qpos": [...]}]` containing
+`list<float32>`. Its metadata always carries a wall-clock nanosecond `timestamp`.
+With input `chunk_id` it also carries that ID, `executor_received_timestamp_ns`,
+`blend_duration_ns` (time from adoption to the last blended command) and
+`blend_policy_points` (how many of the chunk's own time points fall inside that
+blend window, ends included). `blended_chunk_id` identifies the preceding chunk on
+the commands inside the blend window. Arbitrary input metadata is not forwarded.
+These fields describe published commands, not driver acceptance or actual motion.
 
 ## Limitations
 
 - Single-point chunks emit once, not continuously at `control_hz`; their filter
-  advances once. With blending enabled and a one-point overlap, the old point has weight 1 and can
-  replace the new chunk's sole target. Continuous single-target tracking is not
-  implemented. A finished chunk has no remainder for later handoff blending.
+  advances once. With blending enabled and a one-point overlap (a single-point new
+  chunk, or an old trajectory that ends at the handoff instant), the old point has
+  weight 1 and can replace the new chunk's sole target.
+  Continuous single-target tracking is not implemented. A finished chunk has no
+  remainder for later handoff blending.
 - Latest-only queues can replace pending commands or a `reset=true` chunk.
   Unknown commands leave playback and lifecycle state unchanged.
-- Input shape/period validation and coordinated task-failure shutdown remain
-  limited; a blocked reader can outlive an executor failure. Scheduling uses
-  wall time and is not hard real-time. No sensor-time latency compensation or
-  extra velocity/acceleration limits are added here.
+- The row width is not checked against `arms`, and coordinated task-failure
+  shutdown remains limited; a blocked reader can outlive an executor failure. No
+  sensor-time latency compensation or extra velocity/acceleration limits are
+  added here.
 
 ## License
 
