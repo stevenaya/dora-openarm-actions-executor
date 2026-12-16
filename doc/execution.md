@@ -214,8 +214,8 @@ its row times; whatever lies before the start point is skipped.
 Whether there is a **handoff** decides the rest. There is one only if an old
 plan exists, still has points to send, and the new chunk is not a reset. The
 first chunk after Start and a chunk arriving after the old plan has finished are
-built from their own rows alone, in every mode. A reset chunk has its own rule,
-[below](#reset-chunks).
+built from their own rows alone, in every mode, reset or not. A reset chunk that
+meets a running plan has its own rule, [below](#reset-chunks).
 
 | `control_hz` | `mode` | Without handoff | With handoff |
 | --- | --- | --- | --- |
@@ -268,16 +268,20 @@ be far apart where they meet. In **either mode**:
    **Blend**. The window is `blend_duration_ms`; with `null` it is the whole new
    plan; with `0` there is no blending.
 
-This also applies when the old plan had already finished. It does not apply to
-the first chunk after Start, where there is no old plan. `based_on_chunk_id` is
-not checked for a reset chunk.
+This applies only while the old plan is still running. Once it has finished the
+arm is at rest on its last command and there is nothing to join: the new plan
+starts on its own rows, like the first chunk after Start. Stop-and-go chunks are
+always in this case. `based_on_chunk_id` is not checked for a reset chunk.
 
 ### 3.4 After the plan is built
 
 - The plan becomes the active one, cursor on its first point. The rest of the
   old plan is dropped.
-- The filter keeps its state, also for a reset chunk: it holds the last command
-  actually sent, and continuing from it is what keeps the commands from jumping.
+- The filter follows the state of the arm. While the old plan was still
+  running, it keeps its whole state, also for a reset chunk: continuing from the
+  last command actually sent is what keeps the commands from jumping. If the old
+  plan had finished, the arm is at rest on that last command, so the filter is
+  set to rest there: the position is kept, its memory of the motion is dropped.
 - The build time measurement is updated.
 - If the first point is already due (always the case without `control_hz`), it
   is sent at once.
@@ -286,8 +290,9 @@ not checked for a reset chunk.
 
 The filter sits at the very end: one plan point in, one command out. It only
 sees points that are actually sent. Its state starts at the first point it sees
-(output = input), carries across every handoff including a reset chunk, and is
-cleared by Start and Stop.
+(output = input) and carries across every handoff including a reset chunk. When
+a plan follows one that has finished, the state is set to rest on the last
+command sent. Start and Stop clear it.
 
 | `filter_mode` | Formula | Needs `control_hz` |
 | --- | --- | --- |
@@ -353,13 +358,14 @@ This relies on one ordered source of chunks.
 - **Blend with one point of overlap** (a one-point new plan, or an old plan
   ending exactly at the start point): that point has old weight 1, so it is the
   old plan's value.
-- **Old plan already finished.** For an ordinary chunk: no blend, no
-  continuation, and the filter state is kept, so a jump between the held pose
-  and the new chunk is smoothed only by the filter. A reset chunk is blended in
-  from the held pose.
-- **One-row reset chunk.** With blending enabled its single point has old
-  weight 1, so the command repeats the held pose and the chunk's own target is
-  lost. Use `blend_duration_ms: 0` for single-action streams.
+- **Old plan already finished.** For every chunk, reset or not: no blend and no
+  continuation. The filter restarts at rest on the last command sent, so a gap
+  between that pose and the new chunk is smoothed only by the filter. This is
+  the normal case for stop-and-go.
+- **One-row reset chunk while a plan is running.** With blending enabled its
+  single point has old weight 1, so the command repeats the held pose and the
+  chunk's own target is lost. Use `blend_duration_ms: 0` for single-action
+  streams.
 - **`based_on_chunk_id` is checked on arrival only.** If the plan changes
   between arrival and takeover, the chunk is still adopted. A chunk based on the
   pending chunk rather than the active one is rejected.
@@ -398,8 +404,8 @@ Each action is then commanded as it is, the moment it arrives. The reasons:
   rejected as `selected window expired`. `[0]` means "now".
 - **No handoff.** A one-row plan is finished as soon as it is sent, so neither
   `blend` nor `switch` joins it to the next action. `blend_duration_ms: 0` keeps
-  a reset chunk (the first action of a new episode) from being replaced by the
-  held pose.
+  the first action from being replaced by the held pose when it interrupts a
+  longer plan that is still running.
 
 If some smoothing is wanted, `"filter_mode": "ewa"` works without a control
 rate.
