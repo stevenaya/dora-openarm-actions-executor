@@ -121,6 +121,24 @@ def test_reset_chunk_blends_in_from_the_last_command_held(monkeypatch, mode):
     assert values(result, "new")[0] == pytest.approx(0.5 * before + 0.5 * 10)
 
 
+def test_chunk_after_a_finished_plan_starts_as_it_is_from_the_arm_at_rest(monkeypatch):
+    # Stop-and-go: every chunk is a reset chunk and arrives after the old plan has finished.
+    events = [
+        START,
+        (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old", reset=True)),
+        (T0 + 100 * MS, "actions", actions((10, 12), (0, 40 * MS), reset=True)),
+    ]
+    result = run(monkeypatch, events, control_hz=250, filter_mode="causal")
+    # Nothing of the finished plan is blended in, even with the whole chunk as the window.
+    plan = first_joint(result.receipts[-1])
+    np.testing.assert_allclose(plan, np.linspace(10, 12, len(plan)), atol=1e-5)
+    # The filter restarts at rest on the last command sent: no jump, no leftover motion.
+    reference = BiquadLowpass(250, 15, Q=0.5)
+    reference.reset_state([values(result, "old")[-1]])
+    np.testing.assert_allclose(
+        values(result, "new"), [reference.step([point])[0] for point in plan], atol=1e-5)
+
+
 def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
     result = run(monkeypatch, [
         START,

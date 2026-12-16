@@ -135,6 +135,7 @@ class _Executor:
         self.enabled = False
         self.lowpass = filters.build(settings)
         self.command_metadata = {}
+        self.last_sent = None
         # How long building a plan takes on this machine, measured as it runs.
         self.build_ns = 0
 
@@ -213,6 +214,7 @@ class _Executor:
                 )
                 offset += 8
         scheduler.cursor += 1
+        self.last_sent = position
         if index == 0:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
@@ -241,6 +243,15 @@ class _Executor:
             self.reject(chunk.metadata, reason)
         if reason or chunk is None:
             return
+        old = scheduler.active
+        if (
+            self.lowpass is not None
+            and old is not None
+            and scheduler.cursor == len(old.positions)
+        ):
+            # The old plan has finished: the arm rests on the last command sent.
+            # Keep that position in the filter and drop its memory of the motion.
+            self.lowpass.reset_state(self.last_sent)
         scheduler.adopt(
             chunk,
             now_ns,
