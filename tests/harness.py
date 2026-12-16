@@ -45,9 +45,9 @@ class Run:
         return [(value, metadata) for output, value, metadata in self.outputs if output == name]
 
     @property
-    def plans(self):
-        """Every `execution_plan` value; None marks a lifecycle clear."""
-        return [value for value, _ in self.named("execution_plan")]
+    def receipts(self):
+        """Every `receipt` value, in send order."""
+        return [value for value, _ in self.named("receipt")]
 
     def commands(self, arm="right", chunk_id=None):
         """Return `(send time, first joint)` of this arm's commands."""
@@ -116,6 +116,6 @@ def run(monkeypatch, timeline, **settings):
     return Run(outputs, arrays)
 
 
-def first_joint(plan):
-    """Return the first joint of every row of a plan's positions."""
-    return np.asarray(plan["positions"])[:, 0]
+def first_joint(receipt):
+    """Return the first joint of every row of an adopted receipt's plan."""
+    return np.asarray(receipt["plan_positions"])[:, 0]

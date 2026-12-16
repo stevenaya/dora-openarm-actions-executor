@@ -13,7 +13,7 @@ A [Dora](https://dora-rs.ai/) node that executes joint-position action chunks fo
   outputs:
     - move_position_right
     - move_position_left
-    - execution_plan
+    - receipt
   env:
     EXECUTOR: '{"upsample": true, "filter_mode": "causal", "blend_duration_ms": 100}'
 ```
@@ -63,7 +63,7 @@ The value is an Arrow `list<float32>` array of shape `[T, D]`: 8 values per arm
 | `based_on_chunk_id` | Optional dependency: the chunk is rejected unless that plan is still active (`""` when none is). |
 | `episode_attempt_id` | Optional episode fence, see [Episodes](#episodes). |
 | `reset` | Optional. `true` discards the old trajectory without blending and resets the filter. |
-| `inference_mode` | `"stop-and-go"` adds a `completed` receipt, see [Receipts](#execution_plan-output). |
+| `inference_mode` | `"stop-and-go"` adds a `completed` receipt, see [Receipts](#receipt-output). |
 
 `action_window_start`, `interval`, `execution_interval_ns` and
 `action_time_scale` may be present for recorders; the executor ignores them, as
@@ -160,47 +160,49 @@ radians need not fit gripper units. A trial configuration, not a tuning guarante
  "one_euro_beta": 0.5, "one_euro_d_cutoff_hz": 1.0}
 ```
 
-## `execution_plan` output
+## `receipt` output
 
-The executor publishes a receipt for **every** chunk it adopts or rejects, so wire
-this output to the policy node. Each message is one struct; keys that do not apply
-are absent rather than null.
+The executor publishes one receipt for every chunk event: a chunk it adopts, a
+chunk it rejects, and the completion of a stop-and-go chunk. Wire this output to
+the policy node, and to the recorder as a table input. Each message is one
+struct; keys that do not apply are absent rather than null.
 
 | Key | Type | Present | Meaning |
 | --- | --- | --- | --- |
-| `chunk_id` | string | always | Plan currently being executed; `""` if none yet. |
-| `positions` | list of list of float | always | That plan's post-blend, **pre-filter** targets; empty if none yet. |
-| `row_timestamps_ns` | list of int | always | Absolute Unix-ns command time of each row of `positions`. |
-| `start_timestamp_ns` | int | with a plan | First entry of `row_timestamps_ns`. |
-| `sample_chunk_id` | string | always | The chunk this message is a receipt for (`""` if it had no `chunk_id`). |
-| `execution_status` | string | always | `adopted`, `rejected` or `completed`. |
-| `feedback_timestamp_ns` | int | always | When the receipt was produced. |
-| `received_timestamp_ns` | int | always in a dataflow | When the executor received the sample chunk. |
+| `chunk_id` | string | always | The chunk this receipt is about (`""` if it had no `chunk_id`). |
+| `status` | string | always | `adopted`, `rejected` or `completed`. |
+| `timestamp_ns` | int | always | When the event took effect, see below. |
+| `received_timestamp_ns` | int | always in a dataflow | When the executor received the chunk. |
 | `rejection_reason` | string | `rejected` | One of the reasons listed above. |
-| `completed_timestamp_ns` | int | `completed` | Equal to `feedback_timestamp_ns`. |
+| `plan_timestamps_ns` | list of int | `adopted` | Absolute Unix-ns command time of each row of the plan. |
+| `plan_positions` | list of list of float | `adopted` | The plan's post-blend, **pre-filter** targets, one row per time. |
+| `blend_policy_points` | int | `adopted` | How many of the chunk's own time points fall inside the blend window, ends included; 0 without blending. |
 
-- `adopted` is sent with the first command of the adopted trajectory.
-- `rejected` repeats the plan that stays active. An `episode changed` rejection
-  sends nothing.
+- `adopted` is sent with the first command of the adopted trajectory;
+  `timestamp_ns` is the time of the plan's first row.
+- `rejected` carries no plan: the active one stays as its own `adopted` receipt
+  described it. `timestamp_ns` is the moment of rejection. An `episode changed`
+  rejection sends nothing.
 - `completed` is sent only for `inference_mode: stop-and-go` chunks, exactly once,
-  after the final command has gone to every configured arm. The executor then
-  holds the last target until another chunk arrives. Completion describes command
-  dispatch, not physical settling. Stop/intervene/quit never report a partially
-  executed chunk as completed.
-- Start/Stop sends one null struct when a plan was published, clearing it.
+  after the final command has gone to every configured arm; `timestamp_ns` is
+  that moment. The executor then holds the last target until another chunk
+  arrives. Completion describes command dispatch, not physical settling.
+  Stop/intervene/quit never report a partially executed chunk as completed.
+- Start/Stop publishes nothing.
 
 No per-tick progress is sent. The plan is a target, not the driver's limited
 command or physical joint motion; it stays pre-filter so that a policy feeding it
-back (RTC) is not filtered twice. The message metadata carries
-`episode_attempt_id` when one is known.
+back (RTC) is not filtered twice. The message metadata carries the
+`episode_attempt_id` of the chunk the receipt is about, or the executor's current
+attempt when the chunk named none.
 
 ## Episodes
 
 After Start, the first action must match the attempt supplied by that command.
 Once a trajectory is active, an action with a new attempt ID is an in-place task
 switch: it replaces pending work and is treated as a reset chunk. The active
-trajectory continues until the new chunk is due. Receipts use the adopted chunk's
-attempt ID. This assumes one ordered policy output source whose transport discards
+trajectory continues until the new chunk is due. Every receipt uses the attempt
+ID of its own chunk, including a rejection of the new task's first chunk. This assumes one ordered policy output source whose transport discards
 old-generation results; no extra task-control input is required.
 
 ## Command outputs

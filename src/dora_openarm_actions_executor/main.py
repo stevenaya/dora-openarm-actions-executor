@@ -211,44 +211,32 @@ async def _main_executor(node, action_queue, command_queue, settings):
     control_interval = int(1e9 / control_hz)
     scheduler = TrajectoryScheduler()
     enabled = False
-    lowpass = plan = None
+    lowpass = None
     filter_history = filtered_positions = None
 
-    def send_plan(value, attempt_id=None):
-        if attempt_id is None:
-            attempt_id = scheduler.attempt_id
-        metadata = (
-            {}
-            if attempt_id is None
-            else {"episode_attempt_id": attempt_id}
-        )
-        node.send_output("execution_plan", pa.array([value]), metadata)
-
-    def receipt(metadata, status, reason=None):
-        # Every receipt repeats the plan being executed; a rejection still
-        # acknowledges the sample, even with no adopted plan yet. Keys that do
-        # not apply are left out, so Arrow never sees a None inside the struct.
-        value = (
-            dict(plan)
-            if plan is not None
-            else {"chunk_id": "", "positions": [], "row_timestamps_ns": []}
-        )
-        value["sample_chunk_id"] = metadata.get("chunk_id", "")
-        value["execution_status"] = status
-        value["feedback_timestamp_ns"] = time.time_ns()
-        if status == "completed":
-            value["completed_timestamp_ns"] = value["feedback_timestamp_ns"]
-        if reason is not None:
-            value["rejection_reason"] = reason
+    def receipt(metadata, status, timestamp_ns, **extra):
+        # One message per chunk event. Keys that do not apply are left out, so
+        # Arrow never sees a None inside the struct.
+        value = {
+            "chunk_id": metadata.get("chunk_id", ""),
+            "status": status,
+            "timestamp_ns": int(timestamp_ns),
+        }
         if "executor_received_timestamp_ns" in metadata:
             value["received_timestamp_ns"] = metadata["executor_received_timestamp_ns"]
-        send_plan(value, metadata.get("episode_attempt_id")
-                  if metadata.get("inference_mode") == "stop-and-go" else None)
+        value.update(extra)
+        # The receipt belongs to its chunk's episode, whatever runs by now.
+        attempt_id = metadata.get("episode_attempt_id", scheduler.attempt_id)
+        node.send_output(
+            "receipt",
+            pa.array([value]),
+            {} if attempt_id is None else {"episode_attempt_id": attempt_id},
+        )
 
     def reject(metadata, reason):
         print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
         if reason != "episode changed":
-            receipt(metadata, "rejected", reason)
+            receipt(metadata, "rejected", time.time_ns(), rejection_reason=reason)
 
     while True:
         if (
@@ -264,9 +252,6 @@ async def _main_executor(node, action_queue, command_queue, settings):
                     scheduler.clear(event.get("metadata", {}))
                     lowpass = None
                     filter_history = filtered_positions = None
-                    if plan is not None:
-                        send_plan(None)
-                    plan = None
                 continue
             if not enabled:
                 continue
@@ -334,15 +319,15 @@ async def _main_executor(node, action_queue, command_queue, settings):
         if next_ns is not None and now_ns >= next_ns:
             active, i_step = scheduler.active, scheduler.cursor
             if i_step == 0:
-                row_timestamps_ns = active.times_ns.tolist()
-                plan = {
-                    "chunk_id": active.metadata.get("chunk_id", ""),
-                    "start_timestamp_ns": row_timestamps_ns[0],
-                    "row_timestamps_ns": row_timestamps_ns,
+                receipt(
+                    active.metadata,
+                    "adopted",
+                    active.times_ns[0],
+                    plan_timestamps_ns=active.times_ns.tolist(),
                     # RTC consumes pre-filter targets; filtering the prior again causes drift.
-                    "positions": active.positions.tolist(),
-                }
-                receipt(active.metadata, "adopted")
+                    plan_positions=active.positions.tolist(),
+                    blend_policy_points=scheduler.blend_policy_points,
+                )
             position = active.positions[i_step]
             if lowpass is not None:
                 if filter_mode == "zero-phase":
@@ -372,7 +357,7 @@ async def _main_executor(node, action_queue, command_queue, settings):
                     and active.metadata.get("inference_mode") == "stop-and-go"):
                 # Both arms' final commands have been sent. Hold those targets until
                 # the next chunk; this is not a physical joint-settling acknowledgement.
-                receipt(active.metadata, "completed")
+                receipt(active.metadata, "completed", time.time_ns())
 
         deadlines = []
         if scheduler.next_timestamp_ns is not None:
