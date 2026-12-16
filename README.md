@@ -101,7 +101,11 @@ The row time points are the independent variable; rows need not be equally
 spaced.
 
 With `upsample`, PCHIP is rebuilt for each chunk with the row times as knots and
-sampled every `1 / control_hz` from the moment of adoption. It preserves
+sampled on the control grid. The grid points are the multiples of
+`1 / control_hz` on the wall clock, whatever the arrival time, so the command
+period stays fixed across handoffs: a plan starts on the grid point the old plan
+has not commanded yet, else on the next one (at most one period after adoption).
+An untimed chunk puts its first row on that point. PCHIP preserves
 per-joint shape and does not force endpoint velocities to zero. The last sample
 holds the exact final pose without extrapolation, at most one period after the
 last time point. Interpolation guarantees apply before blending/filtering, not

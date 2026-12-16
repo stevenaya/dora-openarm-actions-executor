@@ -116,9 +116,9 @@ def test_absolute_rows_without_takeover_start_on_receipt_and_skip_the_past(monke
     ], mode="switch", upsample=upsample, filter_mode="off")
 
     if upsample:
-        # The last command lands one period after 37 ms and holds the final pose.
-        assert offsets(result) == [25, 29, 33, 37, 41]
-        np.testing.assert_allclose(values(result), [2.5, 2.9, 3.3, 3.7, 4], atol=1e-5)
+        # Commands stay on the 4 ms grid: the first one waits for the next grid point.
+        assert offsets(result) == [28, 32, 36, 40]
+        np.testing.assert_allclose(values(result), [2.8, 3.2, 3.6, 4], atol=1e-5)
     else:
         # One interpolated point on receipt, then each remaining row at its own time.
         assert offsets(result) == [25, 30, 40]
@@ -186,13 +186,14 @@ def test_upsampled_handoff_on_the_control_grid(monkeypatch, mode):
         (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS))),
     ], mode=mode, upsample=True, filter_mode="off", blend_duration_ms=8)
 
-    # The new chunk arrives between two old ticks (8 and 12 ms) and takes over at once.
+    # The new chunk arrives between two old ticks (8 and 12 ms) and takes the next
+    # one, so the command period does not change at the handoff.
     assert offsets(result, "old") == [0, 4, 8]
-    assert offsets(result, "new")[:3] == [10, 14, 18]
+    assert offsets(result, "new")[:3] == [12, 16, 20]
     new = values(result, "new")
     if mode == "blend":
-        # Old is read at 10 and 14 ms (1.0 and 1.4), not at its next unsent tick.
-        np.testing.assert_allclose(new[:3], [1.0, 0.5 * 1.4 + 0.5 * 10, 10], atol=1e-5)
+        # Old is read at 12 and 16 ms (1.2 and 1.6).
+        np.testing.assert_allclose(new[:3], [1.2, 0.5 * 1.6 + 0.5 * 10, 10], atol=1e-5)
     else:
         assert new[0] == 10
     metadata = [m for _, m in result.named("move_position_right") if m["chunk_id"] == "new"]

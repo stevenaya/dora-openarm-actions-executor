@@ -23,10 +23,10 @@ def _interpolate(times_ns, positions, sample_ns):
     return interpolator(samples).astype(np.float32)
 
 
-def _control_grid(times_ns, positions, now_ns, step_ns):
-    """Resample on a fixed period from now; the last sample is the exact final pose."""
-    steps = max(0, (int(times_ns[-1]) - now_ns + step_ns - 1) // step_ns)
-    sample_ns = now_ns + np.arange(steps + 1, dtype=np.int64) * step_ns
+def _control_grid(times_ns, positions, start_ns, step_ns):
+    """Resample on the control grid from `start_ns`; the last sample is the exact final pose."""
+    steps = max(0, (int(times_ns[-1]) - start_ns + step_ns - 1) // step_ns)
+    sample_ns = start_ns + np.arange(steps + 1, dtype=np.int64) * step_ns
     # Keep the command period fixed; a sample past the horizon holds the final pose.
     output = _interpolate(times_ns, positions, sample_ns)
     output[-1] = positions[-1]
@@ -186,14 +186,18 @@ class TrajectoryScheduler:
     def adopt(self, chunk, now_ns, mode, duration_ns, step_ns=None):
         """Place the chunk on the wall clock, then apply only the selected handoff.
 
-        With `step_ns` the trajectory is resampled on that fixed period from
-        now; without it each remaining row keeps its own time point.
+        With `step_ns` the trajectory is resampled on the control grid, whose
+        points are the multiples of `step_ns` whatever the arrival time: the
+        plan starts on the grid point the old plan still owes, else on the next
+        one. Without it the plan starts now and each remaining row keeps its
+        own time point.
         """
-        knots = chunk.times_ns if chunk.timed else now_ns + chunk.times_ns
+        start_ns = now_ns if step_ns is None else self._grid_start(now_ns, step_ns)
+        knots = chunk.times_ns if chunk.timed else start_ns + chunk.times_ns
         if step_ns is None:
-            sample_ns, current = _policy_rows(knots, chunk.positions, now_ns)
+            sample_ns, current = _policy_rows(knots, chunk.positions, start_ns)
         else:
-            sample_ns, current = _control_grid(knots, chunk.positions, now_ns, step_ns)
+            sample_ns, current = _control_grid(knots, chunk.positions, start_ns, step_ns)
         old = self.active
         self.blend_steps = 0
         if (
@@ -209,12 +213,12 @@ class TrajectoryScheduler:
             old.metadata.get("chunk_id") if self.blend_steps else None
         )
         self.blend_duration_ns = (
-            int(sample_ns[self.blend_steps - 1] - now_ns) if self.blend_steps else 0
+            int(sample_ns[self.blend_steps - 1] - start_ns) if self.blend_steps else 0
         )
         # The chunk's own policy time points inside the blend window, ends included.
         self.blend_policy_points = (
             int(np.count_nonzero(
-                (knots >= now_ns) & (knots <= now_ns + self.blend_duration_ns)
+                (knots >= start_ns) & (knots <= start_ns + self.blend_duration_ns)
             ))
             if self.blend_steps
             else 0
@@ -224,6 +228,14 @@ class TrajectoryScheduler:
         if attempt is not None:
             self.attempt_id = attempt
         self.cursor = 0
+
+    def _grid_start(self, now_ns, step_ns):
+        """First grid point of a plan adopted now: never one already commanded."""
+        point = now_ns // step_ns * step_ns
+        due = self.next_timestamp_ns
+        if point == now_ns or (due is not None and due <= now_ns):
+            return point
+        return point + step_ns
 
     @property
     def next_timestamp_ns(self):
