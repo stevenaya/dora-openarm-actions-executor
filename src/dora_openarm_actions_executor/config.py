@@ -40,7 +40,7 @@ class Settings(BaseModel):
     mode: Literal["blend", "switch"] = "blend"
     # None blends over the full overlap; 0 disables blending.
     blend_duration_ms: float | None = Field(None, ge=0)
-    filter_mode: Literal["off", "causal", "zero-phase", "one-euro"] = "causal"
+    filter_mode: Literal["off", "causal", "one-euro"] = "causal"
     filter_cutoff_hz: float = Field(15.0, gt=0)
     filter_q: float = Field(0.5, gt=0)
     filter_grippers: bool = True
@@ -52,7 +52,7 @@ class Settings(BaseModel):
     def _biquad_cutoff_below_nyquist(self):
         if (
             self.upsample
-            and self.filter_mode in ("causal", "zero-phase")
+            and self.filter_mode == "causal"
             and self.filter_cutoff_hz >= self.control_hz / 2
         ):
             raise ValueError("filter_cutoff_hz must be less than half control_hz")

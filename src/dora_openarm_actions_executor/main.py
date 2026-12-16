@@ -15,14 +15,12 @@
 """Node to execute timestamped actions."""
 
 import asyncio
-from collections import deque
 import sys
 import time
 
 import dora
 import numpy as np
 import pyarrow as pa
-from scipy.signal import sosfiltfilt
 
 from dora_openarm_actions_executor import config
 from dora_openarm_actions_executor.trajectory import (
@@ -195,14 +193,6 @@ def _receipt_array(value, plan, extra):
     return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
 
 
-def _zero_phase_commands(positions, lowpass, history):
-    """Filter known future points with raw past context, never feeding outputs back."""
-    context = np.concatenate((np.asarray(history), positions)) if history else positions
-    sos = [[lowpass.b0, lowpass.b1, lowpass.b2, 1.0, lowpass.a1, lowpass.a2]]
-    filtered = sosfiltfilt(sos, context, axis=0, padlen=min(9, len(context) - 1))
-    return filtered[len(history):].astype(np.float32)
-
-
 async def _main_executor(node, action_queue, command_queue, settings):
     arms, mode, filter_mode = settings.arms, settings.mode, settings.filter_mode
     control_hz, filter_grippers = settings.control_hz, settings.filter_grippers
@@ -232,7 +222,6 @@ async def _main_executor(node, action_queue, command_queue, settings):
     scheduler = TrajectoryScheduler()
     enabled = False
     lowpass = None
-    filter_history = filtered_positions = None
     command_metadata = {}
     build_ns = 0
 
@@ -267,11 +256,7 @@ async def _main_executor(node, action_queue, command_queue, settings):
         active, i_step = scheduler.active, scheduler.cursor
         position = active.positions[i_step]
         if lowpass is not None:
-            if filter_mode == "zero-phase":
-                filter_history.append(position.copy())
-                position = filtered_positions[i_step]
-            else:
-                position = lowpass.step(position)
+            position = lowpass.step(position)
             if not filter_grippers:
                 position[7::8] = active.positions[i_step, 7::8]
         output_metadata = {**command_metadata, "timestamp": time.time_ns()}
@@ -319,7 +304,6 @@ async def _main_executor(node, action_queue, command_queue, settings):
                     enabled = new_enabled
                     scheduler.clear(event.get("metadata", {}))
                     lowpass = None
-                    filter_history = filtered_positions = None
                 continue
             if not enabled:
                 continue
@@ -366,18 +350,8 @@ async def _main_executor(node, action_queue, command_queue, settings):
                     lowpass = BiquadLowpass(
                         fs=control_hz, fc=settings.filter_cutoff_hz, Q=settings.filter_q
                     )
-                if filter_mode == "zero-phase":
-                    filter_history = deque(
-                        maxlen=max(9, int(3 * control_hz / settings.filter_cutoff_hz))
-                    )
             if chunk.metadata.get("reset") and lowpass is not None:
                 lowpass.reset_state(scheduler.active.positions[0])
-                if filter_history is not None:
-                    filter_history.clear()
-            if lowpass is not None and filter_mode == "zero-phase":
-                filtered_positions = _zero_phase_commands(
-                    scheduler.active.positions, lowpass, filter_history
-                )
             command_metadata = {}
             chunk_id = chunk.metadata.get("chunk_id")
             if chunk_id is not None:

@@ -38,7 +38,7 @@ environment variables. Restart the executor to change a setting.
 | `control_hz` | `250` | Command rate of the upsampled grid, and the filter sampling rate. Positive. |
 | `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it, continuing from its last points when `upsample` is on. |
 | `blend_duration_ms` | `null` | Blend length. `null` blends the whole overlap; `0` disables blending. |
-| `filter_mode` | `"causal"` | `"off"`, `"causal"` or `"zero-phase"` biquad, or adaptive `"one-euro"`. Filtering needs `upsample`; without it the executor warns and runs unfiltered. |
+| `filter_mode` | `"causal"` | `"off"`, `"causal"` biquad, or adaptive `"one-euro"`. Filtering needs `upsample`; without it the executor warns and runs unfiltered. |
 | `filter_cutoff_hz` | `15` | Biquad cutoff. Positive, and below half `control_hz` when a biquad is active. |
 | `filter_q` | `0.5` | Biquad Q factor, shared by the two biquad modes. Positive. |
 | `filter_grippers` | `true` | Filter grippers too; `false` keeps their pre-filter targets. |
@@ -150,15 +150,6 @@ compared with `0.707`, with a slower response at the same cutoff.
 `filter_grippers: false` applies to every filter mode. It bypasses final
 filtering for index 7 of each 8-value arm block (7 and 15 for bimanual input).
 Upsampling, blending and the published plan are unchanged.
-
-`zero-phase` runs SciPy `sosfiltfilt` on the already available control-rate chunk,
-preceded by up to three cutoff periods of previously sent **raw** targets. It does
-not wait for future observations. Output is filtered only once, after handoff/blend;
-history and the published plan never contain filtered outputs. Forward-backward
-filtering squares the magnitude response, so the same `filter_cutoff_hz` is not an
-identical smoothing strength to `causal`. Finite chunk boundaries and replanning
-can still introduce command discontinuities. Recorded-chunk replay showed larger
-handoff jumps in `zero-phase`; use `causal` as the baseline.
 
 `one-euro` follows the [author's reference algorithm](https://gery.casiez.net/1euro/)
 independently for each joint: `cutoff = min_cutoff + beta * abs(filtered_speed)`.
