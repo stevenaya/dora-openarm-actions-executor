@@ -57,8 +57,7 @@ The value is an Arrow `list<float32>` array of shape `[T, D]`: 8 values per arm
 | Metadata | Use |
 | --- | --- |
 | `row_timestamps_ns` | Required. One integer per row, strictly increasing. |
-| `takeover_timestamp_ns` | Optional, only with absolute time points: when the chunk takes over. |
-| `max_lateness_ns` | Optional bound on how late after its takeover a chunk may still be adopted. |
+| `takeover_deadline_ns` | Optional, only with absolute time points: a chunk that would take over later than this is rejected. It never delays the takeover. |
 | `chunk_id` | Optional identifier, repeated on commands and receipts. |
 | `based_on_chunk_id` | Optional dependency: the chunk is rejected unless that plan is still active (`""` when none is). |
 | `episode_attempt_id` | Optional episode fence, see [Episodes](#episodes). |
@@ -72,11 +71,9 @@ it does legacy `cutoff_hz`.
 `row_timestamps_ns` has two forms, told apart by its first entry:
 
 - **Absolute** (first entry > 0): Unix-epoch nanoseconds on this machine's clock
-  for each row. With `takeover_timestamp_ns` the chunk waits, while the current
-  trajectory continues, and takes over at that instant. Without it the chunk
-  takes over on receipt, or at its first row's time when that is still ahead.
-  Rows already in the past are skipped; the rest keep their times. A takeover
-  earlier than the first row holds the first row's pose until its time.
+  for each row. The chunk takes over on receipt, or at its first row's time when
+  that is still ahead; until then the current trajectory continues. Rows already
+  in the past are skipped; the rest keep their times.
 - **Untimed** (first entry == 0): offsets from zero. The chunk is played from its
   first row as soon as it is taken, row `i` at `adopt time + row_timestamps_ns[i]`.
 
@@ -84,9 +81,9 @@ A chunk is rejected, without interrupting the current trajectory, when it is
 
 - `invalid chunk: …`: no rows, rows of unequal length, missing time points, a
   count other than one per row, non-integer, negative or not strictly increasing
-  time points, or a takeover on an untimed chunk;
+  time points, or a deadline on an untimed chunk;
 - `execution plan changed`: `based_on_chunk_id` is not the active plan;
-- `late beyond tolerance`: taken more than `max_lateness_ns` after its takeover;
+- `late beyond tolerance`: it would take over after `takeover_deadline_ns`;
 - `selected window expired`: its last time point is already in the past;
 - `episode changed`: it belongs to another episode than the one just started.
 
@@ -96,7 +93,7 @@ The reader and executor run separately. Action and command queues each retain
 only their newest pending input, and command processing takes priority.
 
 ```text
-new chunk -> validate -> wait for its takeover -> place rows on the wall clock
+new chunk -> validate -> wait for its first row -> place rows on the wall clock
           -> blend or switch -> optional low-pass -> split arms and send
 ```
 

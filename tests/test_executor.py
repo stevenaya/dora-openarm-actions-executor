@@ -82,19 +82,17 @@ def test_single_row_chunk_is_commanded_once(monkeypatch):
 
 
 @pytest.mark.parametrize("upsample", [False, True])
-def test_timed_takeover_waits_while_the_old_trajectory_continues(monkeypatch, upsample):
-    rows = [T0 + t * MS for t in (0, 10, 20, 30, 40)]
+def test_first_row_ahead_waits_while_the_old_trajectory_continues(monkeypatch, upsample):
+    rows = [T0 + t * MS for t in (20, 30, 40)]
     result = run(monkeypatch, [
         START,
         (T0, "actions", actions((100,) * 9, [8 * MS * i for i in range(9)], chunk_id="old")),
-        (T0 + 2 * MS, "actions", actions((0, 1, 2, 3, 4), rows, based_on_chunk_id="old",
-                                         takeover_timestamp_ns=T0 + 20 * MS)),
+        (T0 + 2 * MS, "actions", actions((2, 3, 4), rows, based_on_chunk_id="old")),
     ], mode="switch", upsample=upsample, filter_mode="off")
 
-    # The old plan keeps running until the takeover instant.
+    # The old plan keeps running until the new chunk's first row is due.
     assert max(offsets(result, "old")) < 20 and len(offsets(result, "old")) >= 3
     new = result.commands(chunk_id="new")
-    # Rows before the takeover are skipped; the rest keep their absolute times.
     if upsample:
         assert offsets(result, "new") == [20, 24, 28, 32, 36, 40]
         np.testing.assert_allclose([v for _, v in new], [2, 2.4, 2.8, 3.2, 3.6, 4], atol=1e-5)
@@ -134,22 +132,6 @@ def test_absolute_rows_in_the_future_wait_for_their_first_row(monkeypatch):
     rows = [T0 + t * MS for t in (50, 60, 70)]
     result = run(monkeypatch, [START, (T0 + 5 * MS, "actions", actions((1, 2, 3), rows))])
     assert offsets(result) == [50, 60, 70] and values(result) == [1, 2, 3]
-
-
-@pytest.mark.parametrize("upsample", [False, True])
-def test_takeover_before_the_first_row_holds_its_pose_until_its_time(monkeypatch, upsample):
-    rows = [T0 + t * MS for t in (20, 28, 36)]
-    result = run(monkeypatch, [
-        START,
-        (T0, "actions", actions((1, 2, 3), rows, takeover_timestamp_ns=T0 + 12 * MS)),
-    ], upsample=upsample, filter_mode="off")
-    if upsample:
-        assert offsets(result) == [12, 16, 20, 24, 28, 32, 36]
-        sent = values(result)
-        np.testing.assert_allclose([sent[0], sent[1], sent[2], sent[4], sent[6]],
-                                   [1, 1, 1, 2, 3], atol=1e-6)
-    else:
-        assert offsets(result) == [12, 20, 28, 36] and values(result) == [1, 1, 2, 3]
 
 
 def test_unequal_absolute_spacing_keeps_each_row_time(monkeypatch):
@@ -322,9 +304,9 @@ def test_rejections_publish_a_receipt_and_keep_the_node_running(monkeypatch):
         (T0 + 22 * MS, "actions", actions((0, 1), (0, 5), chunk_id="stale",
                                       based_on_chunk_id="gone")),
         (T0 + 23 * MS, "actions", actions((5, 6), (0, 5 * MS), chunk_id="good")),
-        # Due at 40 ms but arriving at 48 ms with 5 ms of tolerance.
-        (T0 + 48 * MS, "actions", actions((0, 1, 2), late, chunk_id="late", max_lateness_ns=5 * MS,
-                                      takeover_timestamp_ns=T0 + 40 * MS)),
+        # Accepted until 45 ms but arriving at 48 ms.
+        (T0 + 48 * MS, "actions", actions((0, 1, 2), late, chunk_id="late",
+                                      takeover_deadline_ns=T0 + 45 * MS)),
     ])
 
     receipts = [(r["chunk_id"], r["status"], r.get("rejection_reason"))
@@ -423,7 +405,7 @@ def test_expired_stop_and_go_chunk_rejects_instead_of_deadlocking(monkeypatch):
     result = run(monkeypatch, [
         (T0, "command", command("start", episode_attempt_id="attempt")),
         (T0 + MS, "actions", actions((0, 1, 2), (1, 2, 3), chunk_id="chunk",
-                                     takeover_timestamp_ns=1, episode_attempt_id="attempt",
+                                     episode_attempt_id="attempt",
                                      inference_mode="stop-and-go")),
     ])
     ((name, receipt, metadata),) = result.outputs
@@ -448,8 +430,7 @@ def test_stop_clears_a_future_handoff(monkeypatch):
     result = run(monkeypatch, [
         START,
         (T0, "actions", actions((0,) * 5, [10 * MS * i for i in range(5)], chunk_id="old")),
-        (T0 + 5 * MS, "actions", actions((9, 9), rows, based_on_chunk_id="old",
-                                         takeover_timestamp_ns=T0 + 500 * MS)),
+        (T0 + 5 * MS, "actions", actions((9, 9), rows, based_on_chunk_id="old")),
         (T0 + 100 * MS, "command", command("stop")),
     ])
     assert {metadata["chunk_id"] for _, metadata in result.named("move_position_right")} == {"old"}
@@ -621,7 +602,7 @@ def test_task_switch_clears_pending_old_chunk_without_arm_restart(capsys):
 
     def timed(value, takeover_ns, **metadata):
         return actions((value,) * 20, [takeover_ns + 10 * MS * i for i in range(20)],
-                       takeover_timestamp_ns=takeover_ns, **metadata)
+                       **metadata)
 
     async def scenario():
         action_queue, command_queue = asyncio.Queue(maxsize=1), asyncio.Queue()

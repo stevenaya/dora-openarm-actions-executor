@@ -40,12 +40,12 @@ def test_untimed_chunk_starts_at_zero_and_is_due_immediately():
 
 def test_absolute_chunk_keeps_exact_epoch_nanoseconds():
     times = [T0 + 1, T0 + 33_333_334, T0 + 66_666_667]
-    parsed = chunk(times=times, max_lateness_ns=90)
-    assert parsed.timed and parsed.max_lateness_ns == 90
+    parsed = chunk(times=times, takeover_deadline_ns=T0 + 90)
+    assert parsed.timed and parsed.deadline_ns == T0 + 90
     assert parsed.times_ns.tolist() == times
-    # Without an explicit takeover the chunk is due at its first row.
+    # The chunk may take over from its first row's time on; a deadline does not move that.
     assert parsed.takeover_ns == T0 + 1
-    assert chunk(times=times, takeover_timestamp_ns=T0 + 40).takeover_ns == T0 + 40
+    assert chunk(times=times).deadline_ns is None
 
 
 @pytest.mark.parametrize(
@@ -72,10 +72,9 @@ def test_invalid_time_points_are_chunk_errors(times, message):
         Chunk.from_event(event)
 
 
-def test_takeover_needs_absolute_time_points():
+def test_deadline_needs_absolute_time_points():
     with pytest.raises(ChunkError, match="requires absolute"):
-        chunk(takeover_timestamp_ns=T0)
-    assert chunk(takeover_timestamp_ns=0).takeover_ns == 0  # Zero means absent.
+        chunk(takeover_deadline_ns=T0)
 
 
 def test_malformed_rows_are_chunk_errors():
@@ -267,9 +266,8 @@ def test_waiting_late_and_expired_leave_the_old_trajectory_active():
     scheduler.adopt(scheduler.take(T0)[0], T0, "switch", None, 50)
     new = chunk(
         times=(T0 + 100, T0 + 200, T0 + 300),
-        takeover_timestamp_ns=T0 + 100,
+        takeover_deadline_ns=T0 + 120,
         based_on_chunk_id="old",
-        max_lateness_ns=20,
         episode_attempt_id="a",
     )
     assert scheduler.submit(new) is None
