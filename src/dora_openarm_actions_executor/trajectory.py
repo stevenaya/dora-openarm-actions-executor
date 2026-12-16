@@ -73,8 +73,8 @@ class Chunk:
     times_ns: np.ndarray
     timed: bool
     metadata: dict
-    takeover_ns: int = 0
-    max_lateness_ns: int | None = None
+    takeover_ns: int = 0  # earliest adoption: the first row's time, 0 = on arrival
+    deadline_ns: int | None = None  # adopted later than this: rejected
     owner: object = None
 
     @classmethod
@@ -108,17 +108,17 @@ class Chunk:
         if np.any(np.diff(times) <= 0):
             raise ChunkError("row_timestamps_ns must be strictly increasing")
         timed = bool(times[0] > 0)
-        takeover = int(metadata.get("takeover_timestamp_ns") or 0)
-        if takeover and not timed:
-            raise ChunkError("takeover_timestamp_ns requires absolute row_timestamps_ns")
+        deadline = metadata.get("takeover_deadline_ns")
+        if deadline is not None and not timed:
+            raise ChunkError("takeover_deadline_ns requires absolute row_timestamps_ns")
         return cls(
             positions.reshape(rows, width),
             times,
             timed,
             metadata,
-            # Without an explicit takeover a timed chunk is due at its first row.
-            takeover or (int(times[0]) if timed else 0),
-            metadata.get("max_lateness_ns"),
+            # A timed chunk takes over on arrival, or at its first row when that is ahead.
+            int(times[0]) if timed else 0,
+            None if deadline is None else int(deadline),
             event,
         )
 
@@ -177,11 +177,7 @@ class TrajectoryScheduler:
         if chunk is None or now_ns < chunk.takeover_ns:
             return None, None
         self.pending = None
-        if (
-            chunk.takeover_ns
-            and chunk.max_lateness_ns is not None
-            and now_ns > chunk.takeover_ns + chunk.max_lateness_ns
-        ):
+        if chunk.deadline_ns is not None and now_ns > chunk.deadline_ns:
             return chunk, "late beyond tolerance"
         if chunk.timed and now_ns > chunk.times_ns[-1]:
             return chunk, "selected window expired"
