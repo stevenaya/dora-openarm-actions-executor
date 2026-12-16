@@ -64,9 +64,7 @@ The value is an Arrow `list<float32>` array of shape `[T, D]`: 8 values per arm
 | `reset` | Optional. `true` discards the old trajectory without blending and resets the filter. |
 | `inference_mode` | `"stop-and-go"` adds a `completed` receipt, see [Receipts](#receipt-output). |
 
-`action_window_start`, `interval`, `execution_interval_ns` and
-`action_time_scale` may be present for recorders; the executor ignores them, as
-it does legacy `cutoff_hz`.
+Any other metadata is ignored.
 
 `row_timestamps_ns` has two forms, told apart by its first entry:
 
@@ -75,7 +73,10 @@ it does legacy `cutoff_hz`.
   that is still ahead; until then the current trajectory continues. Rows already
   in the past are skipped; the rest keep their times.
 - **Untimed** (first entry == 0): offsets from zero. The chunk is played from its
-  first row as soon as it is taken, row `i` at `adopt time + row_timestamps_ns[i]`.
+  first row as soon as it is taken, row `i` at `start + row_timestamps_ns[i]`.
+
+With `upsample` the plan starts on the control grid, up to a period after the
+chunk is taken; `start` is that grid point. See [Execution](#execution).
 
 A chunk is rejected, without interrupting the current trajectory, when it is
 
@@ -133,7 +134,7 @@ real-time.
 
 In `blend` mode the head of the new trajectory is mixed with the old one. The old
 trajectory is read **by time**: it is interpolated at each new command time, never
-paired by index. The old weight falls linearly in time from 1 at adoption to 0 at
+paired by index. The old weight falls linearly in time from 1 at the first command to 0 at
 the end of the window. The window is `blend_duration_ms`, clipped to what remains
 of the old trajectory, and rounded up to the next command point of the new
 trajectory. Both trajectories are pre-filter; filtering is applied once, after
@@ -213,7 +214,7 @@ old-generation results; no extra task-control input is required.
 Each arm output is a length-one struct `[{"qpos": [...]}]` containing
 `list<float32>`. Its metadata always carries a wall-clock nanosecond `timestamp`.
 With input `chunk_id` it also carries that ID, `executor_received_timestamp_ns`,
-`blend_duration_ns` (time from adoption to the last blended command) and
+`blend_duration_ns` (time from the plan's first command to the last blended one) and
 `blend_policy_points` (how many of the chunk's own time points fall inside that
 blend window, ends included). `blended_chunk_id` identifies the preceding chunk on
 the commands inside the blend window. Arbitrary input metadata is not forwarded.

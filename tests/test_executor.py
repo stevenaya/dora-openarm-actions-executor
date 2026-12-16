@@ -473,7 +473,7 @@ def test_feedback_stays_raw_while_final_output_is_filtered(
     result = run(monkeypatch, [
         START,
         (T0, "actions", actions((0, 1, 1, 0, 0), [33_333_333 * i for i in range(5)],
-                                width=8 * len(arms), reset=True, cutoff_hz=80)),
+                                width=8 * len(arms), reset=True)),
     ], arms=arms, upsample=True, mode="switch", filter_mode=filter_mode, filter_cutoff_hz=8,
         filter_q=0.6, one_euro_min_cutoff_hz=5, one_euro_beta=0.5, one_euro_d_cutoff_hz=1,
         filter_grippers=filter_grippers)
