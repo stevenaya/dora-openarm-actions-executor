@@ -56,7 +56,7 @@ touch the motors: enabling and disabling them is the driver's business.
 | `chunk_id` | string | no | Repeated on commands and receipts. |
 | `based_on_chunk_id` | string | no | The chunk is only valid while this plan is the active one (`""`: no plan at all). |
 | `episode_attempt_id` | string | no | The episode the chunk belongs to, see [section 5](#5-episodes). |
-| `reset` | bool | no | `true`: start afresh, with no handoff from the old plan and a re-initialised filter. |
+| `reset` | bool | no | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
 | `inference_mode` | string | no | `"stop-and-go"` asks for a `completed` receipt. |
 
 Other metadata is ignored and not forwarded.
@@ -213,8 +213,9 @@ its row times; whatever lies before the start point is skipped.
 
 Whether there is a **handoff** decides the rest. There is one only if an old
 plan exists, still has points to send, and the new chunk is not a reset. The
-first chunk after Start, a reset chunk, and a chunk arriving after the old plan
-has finished are built from their own rows alone, in every mode.
+first chunk after Start and a chunk arriving after the old plan has finished are
+built from their own rows alone, in every mode. A reset chunk has its own rule,
+[below](#reset-chunks).
 
 | `control_hz` | `mode` | Without handoff | With handoff |
 | --- | --- | --- | --- |
@@ -254,12 +255,29 @@ when no new row lies after the start point.
 "The old plan" is always the stored plan as built: after its own blending,
 before filtering.
 
+#### Reset chunks
+
+A reset chunk (`reset: true`, or a new `episode_attempt_id`, see
+[section 5](#5-episodes)) was not computed from the running plan, so the two may
+be far apart where they meet. In **either mode**:
+
+1. The rest of the old plan is dropped. In its place stands a straight line:
+   the last point the old plan commanded, held for ever.
+2. The new plan is built from its own rows (the "without handoff" column).
+3. The new plan is blended in from that held point, as described under
+   **Blend**. The window is `blend_duration_ms`; with `null` it is the whole new
+   plan; with `0` there is no blending.
+
+This also applies when the old plan had already finished. It does not apply to
+the first chunk after Start, where there is no old plan. `based_on_chunk_id` is
+not checked for a reset chunk.
+
 ### 3.4 After the plan is built
 
 - The plan becomes the active one, cursor on its first point. The rest of the
   old plan is dropped.
-- A reset chunk re-initialises the filter at the plan's first point. Any other
-  handoff keeps the filter state.
+- The filter keeps its state, also for a reset chunk: it holds the last command
+  actually sent, and continuing from it is what keeps the commands from jumping.
 - The build time measurement is updated.
 - If the first point is already due (always the case without `control_hz`), it
   is sent at once.
@@ -268,8 +286,8 @@ before filtering.
 
 The filter sits at the very end: one plan point in, one command out. It only
 sees points that are actually sent. Its state starts at the first point it sees
-(output = input), carries across handoffs, is re-initialised by a reset chunk,
-and is cleared by Start and Stop.
+(output = input), carries across every handoff including a reset chunk, and is
+cleared by Start and Stop.
 
 | `filter_mode` | Formula | Needs `control_hz` |
 | --- | --- | --- |
@@ -309,9 +327,10 @@ A chunk rejected on arrival does not replace the pending chunk.
   `episode changed`, silently. This keeps late results of the previous episode
   out. If Start named no episode, nothing is fenced off.
 - **Once a plan is active:** a chunk naming a different episode is a task
-  switch. It is accepted and treated as a reset chunk; the active plan goes on
-  until the new chunk is due. From then on the executor's episode is the new
-  one.
+  switch. It is accepted and treated as a [reset chunk](#reset-chunks): the
+  active plan goes on until the new chunk is due, then stops where it is and the
+  new plan is blended in from there. From then on the executor's episode is the
+  new one.
 - Every receipt carries the episode of its own chunk, also when that chunk is
   rejected.
 
@@ -334,9 +353,13 @@ This relies on one ordered source of chunks.
 - **Blend with one point of overlap** (a one-point new plan, or an old plan
   ending exactly at the start point): that point has old weight 1, so it is the
   old plan's value.
-- **Old plan already finished.** No blend, no continuation, and the filter
-  state is kept, so a jump between the held pose and the new chunk is smoothed
-  only by the filter.
+- **Old plan already finished.** For an ordinary chunk: no blend, no
+  continuation, and the filter state is kept, so a jump between the held pose
+  and the new chunk is smoothed only by the filter. A reset chunk is blended in
+  from the held pose.
+- **One-row reset chunk.** With blending enabled its single point has old
+  weight 1, so the command repeats the held pose and the chunk's own target is
+  lost. Use `blend_duration_ms: 0` for single-action streams.
 - **`based_on_chunk_id` is checked on arrival only.** If the plan changes
   between arrival and takeover, the chunk is still adopted. A chunk based on the
   pending chunk rather than the active one is rejected.
@@ -355,7 +378,7 @@ should run the executor without a control rate and without a filter, and send
 untimed chunks:
 
 ```yaml
-EXECUTOR: '{"control_hz": null, "filter_mode": "off"}'
+EXECUTOR: '{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}'
 ```
 
 ```text
@@ -374,7 +397,9 @@ Each action is then commanded as it is, the moment it arrives. The reasons:
 - **Time.** A one-row chunk with an absolute time that has already passed is
   rejected as `selected window expired`. `[0]` means "now".
 - **No handoff.** A one-row plan is finished as soon as it is sent, so neither
-  `blend` nor `switch` joins it to the next action.
+  `blend` nor `switch` joins it to the next action. `blend_duration_ms: 0` keeps
+  a reset chunk (the first action of a new episode) from being replaced by the
+  held pose.
 
 If some smoothing is wanted, `"filter_mode": "ewa"` works without a control
 rate.

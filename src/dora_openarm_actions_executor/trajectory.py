@@ -78,6 +78,16 @@ def _blend_trajectories(old, sample_ns, current, duration_ns=None):
     return output, count
 
 
+def _hold(old, cursor):
+    """Return the old plan cut off at its last commanded point, held for ever."""
+    last = max(cursor, 1)
+    return replace(
+        old,
+        positions=old.positions[last - 1 : last],
+        times_ns=np.array([np.iinfo(np.int64).max]),
+    )
+
+
 @dataclass
 class Chunk:
     """Parsed input or an adopted, pre-filter control trajectory.
@@ -215,7 +225,9 @@ class TrajectoryScheduler:
 
         `blend` mixes the old plan into the head of the new one. `switch` with
         `step_ns` interpolates on from the old plan's last points; without
-        `step_ns` it starts on the new rows as they are.
+        `step_ns` it starts on the new rows as they are. A reset chunk was not
+        computed from the old plan: in either mode the rest of that plan is
+        dropped and the new one is blended in from its last commanded point.
 
         With `step_ns` the trajectory is resampled on the control grid, whose
         points are the multiples of `step_ns` whatever the arrival time: the
@@ -229,12 +241,9 @@ class TrajectoryScheduler:
         )
         knots = chunk.times_ns if chunk.timed else start_ns + chunk.times_ns
         old = self.active
-        # A handoff needs an old plan that is still running in the same episode.
-        handoff = (
-            old is not None
-            and self.cursor < len(old.positions)
-            and not chunk.metadata.get("reset")
-        )
+        reset = bool(chunk.metadata.get("reset"))
+        # A handoff needs an old plan that is still running and that the chunk follows.
+        handoff = old is not None and self.cursor < len(old.positions) and not reset
         if step_ns is None:
             sample_ns, current = _policy_rows(knots, chunk.positions, start_ns)
         elif mode == "switch" and handoff:
@@ -245,7 +254,9 @@ class TrajectoryScheduler:
         else:
             sample_ns, current = _control_grid(knots, chunk.positions, start_ns, step_ns)
         self.blend_steps = 0
-        if mode == "blend" and handoff:
+        if reset and old is not None:
+            old = _hold(old, self.cursor)
+        if old is not None and (reset or (mode == "blend" and handoff)):
             current, self.blend_steps = _blend_trajectories(
                 old, sample_ns, current, duration_ns
             )
