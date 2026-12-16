@@ -12,7 +12,7 @@ from dora_openarm_actions_executor import main as executor
 
 DEFAULTS = {
     "arms": ["right", "left"],
-    "upsample": False,
+    "upsample": True,
     "control_hz": 250.0,
     "mode": "blend",
     "blend_duration_ms": None,
@@ -23,6 +23,7 @@ DEFAULTS = {
     "one_euro_min_cutoff_hz": 1.0,
     "one_euro_beta": 0.0,
     "one_euro_d_cutoff_hz": 1.0,
+    "ewa_alpha": 0.5,
 }
 
 
@@ -45,6 +46,7 @@ def test_every_key_is_read_from_the_json_object():
         "one_euro_min_cutoff_hz": 5,
         "one_euro_beta": 0.5,
         "one_euro_d_cutoff_hz": 2,
+        "ewa_alpha": 0.2,
     }
     assert set(values) == set(DEFAULTS)
     settings = config.load({"EXECUTOR": json.dumps(values)})
@@ -117,10 +119,10 @@ def test_biquad_cutoff_must_be_below_half_the_control_rate():
     [
         {"upsample": True, "filter_mode": "one-euro", "filter_cutoff_hz": 999},
         {"upsample": True, "filter_mode": "off", "filter_cutoff_hz": 999},
-        {"upsample": False, "filter_mode": "causal", "filter_cutoff_hz": 999},
+        {"upsample": False, "filter_mode": "ewa", "filter_cutoff_hz": 999},
     ],
 )
-def test_cutoff_limit_applies_only_to_an_active_biquad(raw):
+def test_cutoff_limit_applies_only_to_the_biquad(raw):
     assert config.load({"EXECUTOR": json.dumps(raw)}).filter_cutoff_hz == 999
 
 
@@ -153,3 +155,13 @@ def test_main_refuses_command_line_arguments(monkeypatch):
     with pytest.raises(SystemExit, match="EXECUTOR"):
         executor.main()
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("filter_mode", ["causal", "one-euro"])
+def test_fixed_rate_filters_need_upsampling(filter_mode):
+    raw = {"upsample": False, "filter_mode": filter_mode}
+    with pytest.raises(config.ConfigError, match="needs upsample; without it use ewa or off"):
+        config.load({"EXECUTOR": json.dumps(raw)})
+    for allowed in ("ewa", "off"):
+        raw["filter_mode"] = allowed
+        assert config.load({"EXECUTOR": json.dumps(raw)}).filter_mode == allowed

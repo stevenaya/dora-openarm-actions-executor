@@ -34,17 +34,18 @@ environment variables. Restart the executor to change a setting.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `arms` | `["right", "left"]` | Active arms (`"right"`, `"left"`). |
-| `upsample` | `false` | Resample each chunk with PCHIP on the fixed `control_hz` grid. |
+| `upsample` | `true` | Resample each chunk with PCHIP on the fixed `control_hz` grid. `false` commands the rows as they are, at their own times. |
 | `control_hz` | `250` | Command rate of the upsampled grid, and the filter sampling rate. Positive. |
 | `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it, continuing from its last points when `upsample` is on. |
 | `blend_duration_ms` | `null` | Blend length. `null` blends the whole overlap; `0` disables blending. |
-| `filter_mode` | `"causal"` | `"off"`, `"causal"` biquad, or adaptive `"one-euro"`. Filtering needs `upsample`; without it the executor warns and runs unfiltered. |
+| `filter_mode` | `"causal"` | `"off"`, `"causal"` biquad, adaptive `"one-euro"`, or `"ewa"` exponential smoothing. `causal` and `one-euro` need `upsample`; without it only `ewa` and `off` are accepted. |
 | `filter_cutoff_hz` | `15` | Biquad cutoff. Positive, and below half `control_hz` when a biquad is active. |
-| `filter_q` | `0.5` | Biquad Q factor, shared by the two biquad modes. Positive. |
+| `filter_q` | `0.5` | Biquad Q factor. Positive. |
 | `filter_grippers` | `true` | Filter grippers too; `false` keeps their pre-filter targets. |
 | `one_euro_min_cutoff_hz` | `1` | One Euro base cutoff (Hz). Positive. |
 | `one_euro_beta` | `0` | One Euro speed coefficient; zero is fixed-cutoff first-order smoothing. Non-negative. |
 | `one_euro_d_cutoff_hz` | `1` | One Euro cutoff of the derivative estimate (Hz). Positive. |
+| `ewa_alpha` | `0.5` | `ewa` weight of each new point, in (0, 1]; 1 passes the input through. |
 
 There is no time-scale setting. A policy node that wants slower or faster
 playback spaces its `row_timestamps_ns` accordingly.
@@ -151,6 +152,10 @@ compared with `0.707`, with a slower response at the same cutoff.
 `filter_grippers: false` applies to every filter mode. It bypasses final
 filtering for index 7 of each 8-value arm block (7 and 15 for bimanual input).
 Upsampling, blending and the published plan are unchanged.
+
+`ewa` is `y += ewa_alpha * (x - y)` per command. It knows no sample rate, so
+it also works without `upsample`; in turn its smoothing has no fixed cutoff
+frequency and depends on how far apart the commands are.
 
 `one-euro` follows the [author's reference algorithm](https://gery.casiez.net/1euro/)
 independently for each joint: `cutoff = min_cutoff + beta * abs(filtered_speed)`.
