@@ -244,7 +244,9 @@ def test_same_control_grid_for_both_handoff_modes(mode, timed):
         # Policy time points of the new chunk inside [now, now + 100].
         assert scheduler.blend_policy_points == 2
     else:
-        assert result[0] == (21 if timed else 11)
+        # The plan leaves the old one at its position (1.5 at 150) for the next row.
+        np.testing.assert_allclose(result[[0, 2]], [1.5, 31 if timed else 21], atol=1e-5)
+        assert 1.5 < result[1] < result[2]
         assert scheduler.blend_steps == 0 and scheduler.blended_chunk_id is None
         assert scheduler.blend_duration_ns == scheduler.blend_policy_points == 0
 
@@ -255,9 +257,7 @@ def test_plan_starts_on_the_grid_point_not_yet_commanded(sent, start):
     scheduler.adopt(chunk(times=(0, 100, 400), chunk_id="old"), T0, "switch", None, 50)
     scheduler.cursor = sent  # Grid points 0 and 50 are out; 100 only when sent is 3.
     scheduler.adopt(chunk((5, 6, 7)), T0 + 110, "switch", None, 50)
-    # An untimed chunk puts its first row on that grid point.
     assert scheduler.active.times_ns[:2].tolist() == [T0 + start, T0 + start + 50]
-    assert joint(scheduler.active.positions)[0] == 5
 
 
 def test_blend_policy_points_counts_time_points_inside_the_blend():

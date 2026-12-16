@@ -36,7 +36,7 @@ environment variables. Restart the executor to change a setting.
 | `arms` | `["right", "left"]` | Active arms (`"right"`, `"left"`). |
 | `upsample` | `false` | Resample each chunk with PCHIP on the fixed `control_hz` grid. |
 | `control_hz` | `250` | Command rate of the upsampled grid, and the filter sampling rate. Positive. |
-| `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it. |
+| `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it, continuing from its last points when `upsample` is on. |
 | `blend_duration_ms` | `null` | Blend length. `null` blends the whole overlap; `0` disables blending. |
 | `filter_mode` | `"causal"` | `"off"`, `"causal"` or `"zero-phase"` biquad, or adaptive `"one-euro"`. Filtering needs `upsample`; without it the executor warns and runs unfiltered. |
 | `filter_cutoff_hz` | `15` | Biquad cutoff. Positive, and below half `control_hz` when a biquad is active. |
@@ -110,6 +110,14 @@ per-joint shape and does not force endpoint velocities to zero. The last sample
 holds the exact final pose without extrapolation, at most one period after the
 last time point. Interpolation guarantees apply before blending/filtering, not
 to physical motion.
+
+With `upsample` in `switch` mode, a chunk that takes over a running plan is
+interpolated together with that plan's end: the old plan's point on the starting
+grid point and the one a period earlier become the first knots, followed by the
+chunk's rows later than that point. The first command is therefore the old
+plan's own point and the curve leaves it along the old direction; rows at or
+before the starting point are dropped. The first chunk of an episode, a reset
+chunk and a chunk after the old plan has finished use their own rows only.
 
 Without `upsample`, one point is commanded at adoption (the chunk's value at
 that instant, which is its first row for an untimed chunk) and then each
