@@ -10,10 +10,13 @@ import pyarrow as pa
 import pytest
 
 from dora_openarm_actions_executor.config import Settings
+from dora_openarm_actions_executor.filters import (
+    BiquadLowpass,
+    ExponentialSmoothing,
+    OneEuroLowpass,
+)
 from dora_openarm_actions_executor.main import (
     QPOS_TYPE,
-    BiquadLowpass,
-    OneEuroLowpass,
     _apply_command,
     _main_executor,
     _next_input,
@@ -457,11 +460,21 @@ def test_filter_mode_off_sends_the_plan_unchanged(monkeypatch):
     np.testing.assert_array_equal(sent, np.asarray(plan["plan_positions"], dtype=np.float32)[:, :8])
 
 
-def test_filter_without_upsampling_is_disabled_with_a_warning(monkeypatch, capsys):
-    result = run(monkeypatch, [START, (T0, "actions", actions((0, 5), (0, 10 * MS)))],
-                 filter_mode="causal")
-    assert values(result) == [0, 5]
-    assert "filter requires upsample; disabling filter" in capsys.readouterr().out
+def test_exponential_smoothing_works_on_rows_at_their_own_times(monkeypatch):
+    result = run(monkeypatch, [START, (T0, "actions", actions((0, 8, 8), (0, 10 * MS, 30 * MS)))],
+                 filter_mode="ewa", ewa_alpha=0.25)
+    # Each command moves a quarter of the way to its row, whatever the spacing.
+    assert offsets(result) == [0, 10, 30]
+    np.testing.assert_allclose(values(result), [0, 2, 3.5])
+    # The published plan stays unfiltered.
+    np.testing.assert_allclose(first_joint(result.receipts[0]), [0, 8, 8])
+
+
+def test_exponential_smoothing_restarts_at_a_reset():
+    smoothing = ExponentialSmoothing(0.25)
+    assert [float(smoothing.step([value])[0]) for value in (4, 8)] == [4, 5]
+    smoothing.reset_state([0.0])
+    assert float(smoothing.step([0.0])[0]) == 0
 
 
 @pytest.mark.parametrize("filter_mode", ["causal", "one-euro"])

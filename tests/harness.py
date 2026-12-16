@@ -10,6 +10,8 @@ from dora_openarm_actions_executor import main as executor
 from dora_openarm_actions_executor.config import Settings
 
 MS = 1_000_000
+# Unless a test asks for upsampling: each row at its own time, sent as it is.
+RAW = {"upsample": False, "filter_mode": "off"}
 T0 = 1_700_000_000_000_000_000  # An epoch-sized instant: float64 cannot hold it exactly.
 
 
@@ -65,6 +67,8 @@ def run(monkeypatch, timeline, **settings):
     lasts exactly as long as requested unless an input arrives first, so
     command and arrival times are exact.
     """
+    if not settings.get("upsample"):
+        settings = {**RAW, **settings}
     now = [T0]
     outputs, arrays = [], []
     waiting = sorted(timeline, key=lambda item: item[0])
