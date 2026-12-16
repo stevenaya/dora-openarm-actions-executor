@@ -193,41 +193,43 @@ def _receipt_array(value, plan, extra):
     return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
 
 
-async def _main_executor(node, action_queue, command_queue, settings):
-    arms, mode, filter_mode = settings.arms, settings.mode, settings.filter_mode
-    control_hz, filter_grippers = settings.control_hz, settings.filter_grippers
-    use_upsample = settings.upsample
-    use_filter = filter_mode != "off"
-    if not use_upsample and use_filter:
-        print("Warning: filter requires upsample; disabling filter.", flush=True)
-        use_filter = False
-    filter_settings = (
-        f"min_cutoff_hz={settings.one_euro_min_cutoff_hz}, beta={settings.one_euro_beta}, "
-        f"d_cutoff_hz={settings.one_euro_d_cutoff_hz}"
-        if filter_mode == "one-euro"
-        else f"filter_cutoff_hz={settings.filter_cutoff_hz}, filter_q={settings.filter_q}"
+def _new_filter(settings):
+    """Return a fresh final-output filter; None when it is off or there is no fixed rate."""
+    if settings.filter_mode == "off" or not settings.upsample:
+        return None
+    if settings.filter_mode == "one-euro":
+        return OneEuroLowpass(
+            settings.control_hz,
+            settings.one_euro_min_cutoff_hz,
+            settings.one_euro_beta,
+            settings.one_euro_d_cutoff_hz,
+        )
+    return BiquadLowpass(
+        fs=settings.control_hz, fc=settings.filter_cutoff_hz, Q=settings.filter_q
     )
-    print(
-        f"actions-executor mode={mode}, blend_duration_ms={settings.blend_duration_ms}, "
-        f"upsample={use_upsample}, filter={filter_mode if use_filter else 'off'}, "
-        f"{filter_settings}, filter_grippers={filter_grippers}",
-        flush=True,
-    )
-    duration_ns = (
-        None
-        if settings.blend_duration_ms is None
-        else round(settings.blend_duration_ms * 1e6)
-    )
-    control_interval = int(1e9 / control_hz)
-    scheduler = TrajectoryScheduler()
-    enabled = False
-    lowpass = None
-    command_metadata = {}
-    build_ns = 0
 
-    def receipt(metadata, status, timestamp_ns, plan=None, **extra):
-        # One message per chunk event. Keys that do not apply are left out, so
-        # Arrow never sees a None inside the struct.
+
+class _Executor:
+    """Plays adopted plans on the wall clock and reports what became of every chunk."""
+
+    def __init__(self, node, settings):
+        self.node, self.settings = node, settings
+        self.period_ns = int(1e9 / settings.control_hz)
+        self.blend_ns = (
+            None
+            if settings.blend_duration_ms is None
+            else round(settings.blend_duration_ms * 1e6)
+        )
+        self.scheduler = TrajectoryScheduler()
+        self.enabled = False
+        self.lowpass = _new_filter(settings)
+        self.command_metadata = {}
+        # How long building a plan takes on this machine, measured as it runs.
+        self.build_ns = 0
+
+    def receipt(self, metadata, status, timestamp_ns, plan=None, **extra):
+        """Publish one message for a chunk event."""
+        # Keys that do not apply are left out, so Arrow never sees a None inside the struct.
         value = {
             "chunk_id": metadata.get("chunk_id", ""),
             "status": status,
@@ -236,148 +238,172 @@ async def _main_executor(node, action_queue, command_queue, settings):
         if "executor_received_timestamp_ns" in metadata:
             value["received_timestamp_ns"] = metadata["executor_received_timestamp_ns"]
         # The receipt belongs to its chunk's episode, whatever runs by now.
-        attempt_id = metadata.get("episode_attempt_id", scheduler.attempt_id)
-        node.send_output(
+        attempt_id = metadata.get("episode_attempt_id", self.scheduler.attempt_id)
+        self.node.send_output(
             "receipt",
             _receipt_array(value, plan, extra),
             {} if attempt_id is None else {"episode_attempt_id": attempt_id},
         )
 
-    def reject(metadata, reason):
+    def reject(self, metadata, reason):
+        """Drop a chunk; every reason but a stale episode is reported."""
         print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
         if reason != "episode changed":
-            receipt(metadata, "rejected", time.time_ns(), rejection_reason=reason)
+            self.receipt(metadata, "rejected", time.time_ns(), rejection_reason=reason)
 
-    def send_due():
-        """Send the active plan's command if its grid point has come."""
+    def lifecycle(self, event, action_queue):
+        """Apply a Start or Stop command: forget every plan and the filter state."""
+        enabled = _apply_command(event, action_queue)
+        if enabled is None:
+            return
+        self.enabled = enabled
+        self.scheduler.clear(event.get("metadata", {}))
+        self.lowpass = _new_filter(self.settings)
+
+    def submit(self, event):
+        """Queue a new chunk as the pending one, or reject it."""
+        try:
+            chunk = Chunk.from_event(event)
+        except ChunkError as error:
+            metadata = event["metadata"]
+            self.reject(
+                metadata,
+                "episode changed"
+                if self.scheduler.episode_changed(metadata)
+                else f"invalid chunk: {error}",
+            )
+            return
+        reason = self.scheduler.submit(chunk)
+        if reason:
+            self.reject(chunk.metadata, reason)
+
+    def send_due(self):
+        """Send the active plan's next command if its time has come."""
+        scheduler = self.scheduler
         next_ns = scheduler.next_timestamp_ns
         if next_ns is None or time.time_ns() < next_ns:
             return
-        active, i_step = scheduler.active, scheduler.cursor
-        position = active.positions[i_step]
-        if lowpass is not None:
-            position = lowpass.step(position)
-            if not filter_grippers:
-                position[7::8] = active.positions[i_step, 7::8]
-        output_metadata = {**command_metadata, "timestamp": time.time_ns()}
-        if (
-            scheduler.blended_chunk_id is not None
-            and i_step < scheduler.blend_steps
-        ):
-            output_metadata["blended_chunk_id"] = scheduler.blended_chunk_id
+        active, index = scheduler.active, scheduler.cursor
+        position = active.positions[index]
+        if self.lowpass is not None:
+            position = self.lowpass.step(position)
+            if not self.settings.filter_grippers:
+                position[7::8] = active.positions[index, 7::8]
+        metadata = {**self.command_metadata, "timestamp": time.time_ns()}
+        if scheduler.blended_chunk_id is not None and index < scheduler.blend_steps:
+            metadata["blended_chunk_id"] = scheduler.blended_chunk_id
         offset = 0
         for arm in ("right", "left"):
-            if arm in arms:
-                node.send_output(
+            if arm in self.settings.arms:
+                self.node.send_output(
                     f"move_position_{arm}",
                     _qpos_output(position[offset : offset + 8]),
-                    output_metadata,
+                    metadata,
                 )
                 offset += 8
         scheduler.cursor += 1
-        if i_step == 0:
+        if index == 0:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
-            receipt(
+            self.receipt(
                 active.metadata,
                 "adopted",
                 active.times_ns[0],
                 plan=active,
                 blend_policy_points=scheduler.blend_policy_points,
             )
-        if (scheduler.cursor == len(active.positions)
-                and active.metadata.get("inference_mode") == "stop-and-go"):
+        if (
+            scheduler.cursor == len(active.positions)
+            and active.metadata.get("inference_mode") == "stop-and-go"
+        ):
             # Both arms' final commands have been sent. Hold those targets until
             # the next chunk; this is not a physical joint-settling acknowledgement.
-            receipt(active.metadata, "completed", time.time_ns())
+            self.receipt(active.metadata, "completed", time.time_ns())
 
-    while True:
-        if (
-            not command_queue.empty()
-            or not action_queue.empty()
-            or (scheduler.pending is None and scheduler.next_timestamp_ns is None)
-        ):
-            event_id, event = await _next_input(action_queue, command_queue)
-            if event_id == "command":
-                new_enabled = _apply_command(event, action_queue)
-                if new_enabled is not None:
-                    enabled = new_enabled
-                    scheduler.clear(event.get("metadata", {}))
-                    lowpass = None
-                continue
-            if not enabled:
-                continue
-            try:
-                chunk = Chunk.from_event(event)
-            except ChunkError as error:
-                metadata = event["metadata"]
-                reject(
-                    metadata,
-                    "episode changed"
-                    if scheduler.episode_changed(metadata)
-                    else f"invalid chunk: {error}",
-                )
-            else:
-                reason = scheduler.submit(chunk)
-                if reason:
-                    reject(chunk.metadata, reason)
-
-        # The old plan's due command goes out before any new plan is built.
-        send_due()
+    def adopt_pending(self):
+        """Turn the pending chunk into the active plan once it is due, or reject it."""
+        scheduler, settings = self.scheduler, self.settings
         now_ns = time.time_ns()
         # Waiting for the next command only helps while it is less than half a period away.
-        chunk, reason = scheduler.take(now_ns, min(build_ns, control_interval // 2))
+        chunk, reason = scheduler.take(now_ns, min(self.build_ns, self.period_ns // 2))
         if reason:
-            reject(chunk.metadata, reason)
-        elif chunk is not None:
-            scheduler.adopt(
-                chunk,
-                now_ns,
-                mode,
-                duration_ns,
-                control_interval if use_upsample else None,
-                build_ns,
+            self.reject(chunk.metadata, reason)
+        if reason or chunk is None:
+            return
+        scheduler.adopt(
+            chunk,
+            now_ns,
+            settings.mode,
+            self.blend_ns,
+            self.period_ns if settings.upsample else None,
+            self.build_ns,
+        )
+        if chunk.metadata.get("reset") and self.lowpass is not None:
+            self.lowpass.reset_state(scheduler.active.positions[0])
+        self.command_metadata = {}
+        if "chunk_id" in chunk.metadata:
+            self.command_metadata.update(
+                chunk_id=chunk.metadata["chunk_id"],
+                blend_duration_ns=scheduler.blend_duration_ns,
+                blend_policy_points=scheduler.blend_policy_points,
             )
-            if use_filter and lowpass is None:
-                if filter_mode == "one-euro":
-                    lowpass = OneEuroLowpass(
-                        control_hz,
-                        settings.one_euro_min_cutoff_hz,
-                        settings.one_euro_beta,
-                        settings.one_euro_d_cutoff_hz,
-                    )
-                else:
-                    lowpass = BiquadLowpass(
-                        fs=control_hz, fc=settings.filter_cutoff_hz, Q=settings.filter_q
-                    )
-            if chunk.metadata.get("reset") and lowpass is not None:
-                lowpass.reset_state(scheduler.active.positions[0])
-            command_metadata = {}
-            chunk_id = chunk.metadata.get("chunk_id")
-            if chunk_id is not None:
-                command_metadata.update(
-                    chunk_id=chunk_id,
-                    blend_duration_ns=scheduler.blend_duration_ns,
-                    blend_policy_points=scheduler.blend_policy_points,
-                )
-                if "executor_received_timestamp_ns" in chunk.metadata:
-                    command_metadata["executor_received_timestamp_ns"] = chunk.metadata[
-                        "executor_received_timestamp_ns"
-                    ]
-            # How long building a plan takes here: rises at once, falls slowly.
-            elapsed_ns = time.time_ns() - now_ns
-            build_ns = max(elapsed_ns, (9 * build_ns + elapsed_ns) // 10)
-            # A plan whose first grid point has already come starts right away.
-            send_due()
+            if "executor_received_timestamp_ns" in chunk.metadata:
+                self.command_metadata["executor_received_timestamp_ns"] = chunk.metadata[
+                    "executor_received_timestamp_ns"
+                ]
+        # Rises at once, falls slowly.
+        elapsed_ns = time.time_ns() - now_ns
+        self.build_ns = max(elapsed_ns, (9 * self.build_ns + elapsed_ns) // 10)
+        # A plan whose first command is already due starts right away.
+        self.send_due()
 
-        deadlines = []
-        if scheduler.next_timestamp_ns is not None:
-            deadlines.append(scheduler.next_timestamp_ns)
-        if scheduler.pending is not None:
-            deadlines.append(scheduler.pending.takeover_ns)
-        if deadlines:
-            delay_ns = max(0, min(deadlines) - time.time_ns())
-            await asyncio.sleep(min(delay_ns, control_interval) / 1e9)
+    async def run(self, action_queue, command_queue):
+        """Serve inputs and the command clock until cancelled."""
+        scheduler = self.scheduler
+        while True:
+            idle = scheduler.pending is None and scheduler.next_timestamp_ns is None
+            if idle or not command_queue.empty() or not action_queue.empty():
+                event_id, event = await _next_input(action_queue, command_queue)
+                if event_id == "command":
+                    self.lifecycle(event, action_queue)
+                    continue
+                if not self.enabled:
+                    continue
+                self.submit(event)
+
+            # The old plan's due command goes out before any new plan is built.
+            self.send_due()
+            self.adopt_pending()
+
+            deadlines = []
+            if scheduler.next_timestamp_ns is not None:
+                deadlines.append(scheduler.next_timestamp_ns)
+            if scheduler.pending is not None:
+                deadlines.append(scheduler.pending.takeover_ns)
+            if deadlines:
+                delay_ns = max(0, min(deadlines) - time.time_ns())
+                await asyncio.sleep(min(delay_ns, self.period_ns) / 1e9)
+
+
+async def _main_executor(node, action_queue, command_queue, settings):
+    filter_mode = settings.filter_mode
+    if not settings.upsample and filter_mode != "off":
+        print("Warning: filter requires upsample; disabling filter.", flush=True)
+        filter_mode = "off"
+    filter_settings = (
+        f"min_cutoff_hz={settings.one_euro_min_cutoff_hz}, beta={settings.one_euro_beta}, "
+        f"d_cutoff_hz={settings.one_euro_d_cutoff_hz}"
+        if settings.filter_mode == "one-euro"
+        else f"filter_cutoff_hz={settings.filter_cutoff_hz}, filter_q={settings.filter_q}"
+    )
+    print(
+        f"actions-executor mode={settings.mode}, "
+        f"blend_duration_ms={settings.blend_duration_ms}, "
+        f"upsample={settings.upsample}, filter={filter_mode}, "
+        f"{filter_settings}, filter_grippers={settings.filter_grippers}",
+        flush=True,
+    )
+    await _Executor(node, settings).run(action_queue, command_queue)
 
 
 async def _main_dora(node, action_queue, command_queue, executor_task):
@@ -386,7 +412,6 @@ async def _main_dora(node, action_queue, command_queue, executor_task):
         if event["type"] != "INPUT":
             break
 
-        # Main process
         if event["id"] == "actions":
             event["metadata"] = dict(event["metadata"])
             event["metadata"]["executor_received_timestamp_ns"] = time.time_ns()
