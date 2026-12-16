@@ -249,6 +249,17 @@ def test_same_control_grid_for_both_handoff_modes(mode, timed):
         assert scheduler.blend_duration_ns == scheduler.blend_policy_points == 0
 
 
+@pytest.mark.parametrize("sent, start", [(2, 100), (3, 150)])
+def test_plan_starts_on_the_grid_point_not_yet_commanded(sent, start):
+    scheduler = TrajectoryScheduler()
+    scheduler.adopt(chunk(times=(0, 100, 400), chunk_id="old"), T0, "switch", None, 50)
+    scheduler.cursor = sent  # Grid points 0 and 50 are out; 100 only when sent is 3.
+    scheduler.adopt(chunk((5, 6, 7)), T0 + 110, "switch", None, 50)
+    # An untimed chunk puts its first row on that grid point.
+    assert scheduler.active.times_ns[:2].tolist() == [T0 + start, T0 + start + 50]
+    assert joint(scheduler.active.positions)[0] == 5
+
+
 def test_blend_policy_points_counts_time_points_inside_the_blend():
     scheduler = TrajectoryScheduler()
     scheduler.adopt(chunk((0, 1), (0, 1000), chunk_id="old"), T0, "blend", None, 50)
