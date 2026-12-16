@@ -39,6 +39,9 @@ sends one position command per arm at each plan point.
   that will be played, `rejected` with a reason, and `completed` for stop-and-go
   chunks once the last command is out.
 
+A policy that sends one action at a time should use
+`{"control_hz": null, "filter_mode": "off"}` and `row_timestamps_ns: [0]`.
+
 [doc/execution.md](doc/execution.md) describes the loop, every branch, the
 message formats and the edge cases.
 

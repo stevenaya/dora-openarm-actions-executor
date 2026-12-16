@@ -329,7 +329,8 @@ This relies on one ordered source of chunks.
 - **A chunk taken exactly at its last row's time** is not expired; its plan is
   that single last pose.
 - **One-row chunk.** The plan is one point, sent once; nothing is repeated at
-  `control_hz`.
+  `control_hz`. See [section 7](#7-single-action-streams) for a policy that
+  sends one action at a time.
 - **Blend with one point of overlap** (a one-point new plan, or an old plan
   ending exactly at the start point): that point has old weight 1, so it is the
   old plan's value.
@@ -346,3 +347,34 @@ This relies on one ordered source of chunks.
   price is one late command at the handoff.
 - **Settings are fixed for the life of the process.** Restart the node to
   change one.
+
+## 7. Single-action streams
+
+A policy that sends one action per inference (a one-row chunk every step)
+should run the executor without a control rate and without a filter, and send
+untimed chunks:
+
+```yaml
+EXECUTOR: '{"control_hz": null, "filter_mode": "off"}'
+```
+
+```text
+row_timestamps_ns: [0]
+```
+
+Each action is then commanded as it is, the moment it arrives. The reasons:
+
+- **Filter.** `causal` and `one-euro` are designed for `control_hz` steps per
+  second, but a one-row plan advances the filter once. At 30 actions per second
+  the default filter is stepped about eight times too slowly and lags badly: the
+  inputs 0, 1, 2, 3, 4 come out as 0, 0.03, 0.14, 0.38, 0.76. The node does not
+  detect this.
+- **Grid.** With `control_hz` every action waits for the next grid point, up to
+  one period, so the command interval jitters by one period.
+- **Time.** A one-row chunk with an absolute time that has already passed is
+  rejected as `selected window expired`. `[0]` means "now".
+- **No handoff.** A one-row plan is finished as soon as it is sent, so neither
+  `blend` nor `switch` joins it to the next action.
+
+If some smoothing is wanted, `"filter_mode": "ewa"` works without a control
+rate.
