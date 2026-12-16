@@ -33,6 +33,24 @@ def _control_grid(times_ns, positions, start_ns, step_ns):
     return sample_ns, output
 
 
+def _continue_old(old, times_ns, positions, start_ns, step_ns):
+    """Lead the new rows after `start_ns` with the old plan's points up to it.
+
+    The old plan's point on `start_ns` and the one a period earlier become the
+    first knots, so the resampled plan leaves the old one at its position and
+    along its direction. Rows at or before `start_ns` are replaced by them.
+    """
+    later = times_ns > start_ns
+    lead = np.array([start_ns - step_ns, start_ns], dtype=np.int64)
+    lead = lead[lead >= old.times_ns[0]]
+    if not later.any() or lead.size == 0:
+        return times_ns, positions
+    return (
+        np.concatenate((lead, times_ns[later])),
+        np.concatenate((_interpolate(old.times_ns, old.positions, lead), positions[later])),
+    )
+
+
 def _policy_rows(times_ns, positions, now_ns):
     """Command one point now, then every remaining row at its own time point."""
     future = times_ns > now_ns
@@ -186,6 +204,10 @@ class TrajectoryScheduler:
     def adopt(self, chunk, now_ns, mode, duration_ns, step_ns=None):
         """Place the chunk on the wall clock, then apply only the selected handoff.
 
+        `blend` mixes the old plan into the head of the new one. `switch` with
+        `step_ns` interpolates on from the old plan's last points; without
+        `step_ns` it starts on the new rows as they are.
+
         With `step_ns` the trajectory is resampled on the control grid, whose
         points are the multiples of `step_ns` whatever the arrival time: the
         plan starts on the grid point the old plan still owes, else on the next
@@ -194,18 +216,24 @@ class TrajectoryScheduler:
         """
         start_ns = now_ns if step_ns is None else self._grid_start(now_ns, step_ns)
         knots = chunk.times_ns if chunk.timed else start_ns + chunk.times_ns
-        if step_ns is None:
-            sample_ns, current = _policy_rows(knots, chunk.positions, start_ns)
-        else:
-            sample_ns, current = _control_grid(knots, chunk.positions, start_ns, step_ns)
         old = self.active
-        self.blend_steps = 0
-        if (
-            mode == "blend"
-            and old is not None
+        # A handoff needs an old plan that is still running in the same episode.
+        handoff = (
+            old is not None
             and self.cursor < len(old.positions)
             and not chunk.metadata.get("reset")
-        ):
+        )
+        if step_ns is None:
+            sample_ns, current = _policy_rows(knots, chunk.positions, start_ns)
+        elif mode == "switch" and handoff:
+            sample_ns, current = _control_grid(
+                *_continue_old(old, knots, chunk.positions, start_ns, step_ns),
+                start_ns, step_ns,
+            )
+        else:
+            sample_ns, current = _control_grid(knots, chunk.positions, start_ns, step_ns)
+        self.blend_steps = 0
+        if mode == "blend" and handoff:
             current, self.blend_steps = _blend_trajectories(
                 old, sample_ns, current, duration_ns
             )

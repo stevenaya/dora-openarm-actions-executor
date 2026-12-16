@@ -95,7 +95,9 @@ def test_first_row_ahead_waits_while_the_old_trajectory_continues(monkeypatch, u
     new = result.commands(chunk_id="new")
     if upsample:
         assert offsets(result, "new") == [20, 24, 28, 32, 36, 40]
-        np.testing.assert_allclose([v for _, v in new], [2, 2.4, 2.8, 3.2, 3.6, 4], atol=1e-5)
+        # The plan starts on the old plan's point, then follows the rows after 20 ms.
+        first, *_, at_32, at_36, last = [v for _, v in new]
+        assert (first, last) == (100, 4) and 3 <= at_32 <= at_36 <= 4
     else:
         assert offsets(result, "new") == [20, 30, 40]
         assert [v for _, v in new] == [2, 3, 4]
@@ -195,7 +197,9 @@ def test_upsampled_handoff_on_the_control_grid(monkeypatch, mode):
         # Old is read at 12 and 16 ms (1.2 and 1.6).
         np.testing.assert_allclose(new[:3], [1.2, 0.5 * 1.6 + 0.5 * 10, 10], atol=1e-5)
     else:
-        assert new[0] == 10
+        # Starts on the old plan's point at 12 ms and reaches the chunk's rows after it.
+        np.testing.assert_allclose([new[0], new[-1]], [1.2, 10], atol=1e-5)
+        assert all(a <= b for a, b in zip(new, new[1:]))
     metadata = [m for _, m in result.named("move_position_right") if m["chunk_id"] == "new"]
     assert ("blended_chunk_id" in metadata[0]) == (mode == "blend")
     assert metadata[0]["blend_duration_ns"] == (8 * MS if mode == "blend" else 0)
