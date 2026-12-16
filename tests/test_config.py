@@ -12,7 +12,6 @@ from dora_openarm_actions_executor import main as executor
 
 DEFAULTS = {
     "arms": ["right", "left"],
-    "upsample": True,
     "control_hz": 250.0,
     "mode": "blend",
     "blend_duration_ms": None,
@@ -35,7 +34,6 @@ def test_unset_or_empty_gives_defaults(environ):
 def test_every_key_is_read_from_the_json_object():
     values = {
         "arms": ["left"],
-        "upsample": True,
         "control_hz": 500,
         "mode": "switch",
         "blend_duration_ms": 0,
@@ -77,8 +75,7 @@ def test_old_per_key_variables_are_not_read(monkeypatch, name):
         ('{"control_hz": "250"}', "control_hz"),
         ('{"control_hz": 0}', "control_hz"),
         ('{"control_hz": Infinity}', "control_hz"),
-        ('{"upsample": "yes"}', "upsample"),
-        ('{"upsample": 1}', "upsample"),
+        ('{"upsample": true}', "upsample"),  # Replaced by control_hz.
         ('{"arms": "right,left"}', "arms"),
         ('{"arms": ["both"]}', "arms.0"),
         ('{"arms": []}', "arms"),
@@ -107,7 +104,7 @@ def test_non_object_values_name_the_variable(raw):
 
 
 def test_biquad_cutoff_must_be_below_half_the_control_rate():
-    raw = {"upsample": True, "filter_mode": "causal", "filter_cutoff_hz": 125}
+    raw = {"filter_mode": "causal", "filter_cutoff_hz": 125}
     with pytest.raises(config.ConfigError, match="less than half control_hz"):
         config.load({"EXECUTOR": json.dumps(raw)})
     raw["control_hz"] = 500
@@ -117,9 +114,9 @@ def test_biquad_cutoff_must_be_below_half_the_control_rate():
 @pytest.mark.parametrize(
     "raw",
     [
-        {"upsample": True, "filter_mode": "one-euro", "filter_cutoff_hz": 999},
-        {"upsample": True, "filter_mode": "off", "filter_cutoff_hz": 999},
-        {"upsample": False, "filter_mode": "ewa", "filter_cutoff_hz": 999},
+        {"filter_mode": "one-euro", "filter_cutoff_hz": 999},
+        {"filter_mode": "off", "filter_cutoff_hz": 999},
+        {"control_hz": None, "filter_mode": "ewa", "filter_cutoff_hz": 999},
     ],
 )
 def test_cutoff_limit_applies_only_to_the_biquad(raw):
@@ -130,10 +127,10 @@ def test_main_passes_validated_settings(monkeypatch):
     run = AsyncMock()
     monkeypatch.setattr(executor, "_main_async", run)
     monkeypatch.setattr("sys.argv", ["executor"])
-    monkeypatch.setenv("EXECUTOR", '{"upsample": true, "filter_mode": "off"}')
+    monkeypatch.setenv("EXECUTOR", '{"control_hz": 500, "filter_mode": "off"}')
     executor.main()
     (settings,) = run.await_args.args
-    assert settings.upsample is True and settings.filter_mode == "off"
+    assert settings.control_hz == 500 and settings.filter_mode == "off"
 
 
 def test_main_fails_before_node_start_on_invalid_settings(monkeypatch):
@@ -158,9 +155,9 @@ def test_main_refuses_command_line_arguments(monkeypatch):
 
 
 @pytest.mark.parametrize("filter_mode", ["causal", "one-euro"])
-def test_fixed_rate_filters_need_upsampling(filter_mode):
-    raw = {"upsample": False, "filter_mode": filter_mode}
-    with pytest.raises(config.ConfigError, match="needs upsample; without it use ewa or off"):
+def test_fixed_rate_filters_need_a_control_rate(filter_mode):
+    raw = {"control_hz": None, "filter_mode": filter_mode}
+    with pytest.raises(config.ConfigError, match="needs control_hz; without it use ewa or off"):
         config.load({"EXECUTOR": json.dumps(raw)})
     for allowed in ("ewa", "off"):
         raw["filter_mode"] = allowed

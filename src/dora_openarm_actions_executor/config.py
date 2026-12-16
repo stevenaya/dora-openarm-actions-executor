@@ -35,8 +35,8 @@ class Settings(BaseModel):
     )
 
     arms: list[Literal["right", "left"]] = Field(["right", "left"], min_length=1)
-    upsample: bool = True
-    control_hz: float = Field(250.0, gt=0)
+    # Command rate every chunk is resampled to; None commands the rows as they are.
+    control_hz: float | None = Field(250.0, gt=0)
     mode: Literal["blend", "switch"] = "blend"
     # None blends over the full overlap; 0 disables blending.
     blend_duration_ms: float | None = Field(None, ge=0)
@@ -52,13 +52,14 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _filter_fits_the_command_rate(self):
-        # `causal` and `one-euro` are designed for the fixed rate upsampling gives.
-        if not self.upsample and self.filter_mode in ("causal", "one-euro"):
-            raise ValueError(
-                f"filter_mode {self.filter_mode} needs upsample; "
-                "without it use ewa or off"
-            )
-        if self.filter_mode == "causal" and self.filter_cutoff_hz >= self.control_hz / 2:
+        # `causal` and `one-euro` are designed for a fixed command rate.
+        if self.control_hz is None:
+            if self.filter_mode in ("causal", "one-euro"):
+                raise ValueError(
+                    f"filter_mode {self.filter_mode} needs control_hz; "
+                    "without it use ewa or off"
+                )
+        elif self.filter_mode == "causal" and self.filter_cutoff_hz >= self.control_hz / 2:
             raise ValueError("filter_cutoff_hz must be less than half control_hz")
         return self
 
