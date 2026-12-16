@@ -249,8 +249,6 @@ class _Executor:
             self.grid_ns,
             self.build_ns,
         )
-        if chunk.metadata.get("reset") and self.lowpass is not None:
-            self.lowpass.reset_state(scheduler.active.positions[0])
         self.command_metadata = {}
         if "chunk_id" in chunk.metadata:
             self.command_metadata.update(
