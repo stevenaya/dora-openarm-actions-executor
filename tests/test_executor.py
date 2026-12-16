@@ -19,7 +19,6 @@ from dora_openarm_actions_executor.main import (
     _next_input,
     _put_latest,
     _qpos_output,
-    _zero_phase_commands,
 )
 from harness import MS, T0, actions, command, first_joint, run
 
@@ -465,7 +464,7 @@ def test_filter_without_upsampling_is_disabled_with_a_warning(monkeypatch, capsy
     assert "filter requires upsample; disabling filter" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("filter_mode", ["causal", "zero-phase", "one-euro"])
+@pytest.mark.parametrize("filter_mode", ["causal", "one-euro"])
 @pytest.mark.parametrize("filter_grippers", [True, False])
 @pytest.mark.parametrize("arms", [["right"], ["left"], ["right", "left"]])
 def test_feedback_stays_raw_while_final_output_is_filtered(
@@ -490,11 +489,7 @@ def test_feedback_stays_raw_while_final_output_is_filtered(
     assert not np.allclose(output[:, 0], raw[:, 0])
     reference = (OneEuroLowpass(250, min_cutoff=5, beta=0.5, d_cutoff=1)
                  if filter_mode == "one-euro" else BiquadLowpass(250, 8, Q=0.6))
-    expected = (
-        _zero_phase_commands(raw, reference, [])
-        if filter_mode == "zero-phase"
-        else np.asarray([reference.step(point) for point in raw])
-    )
+    expected = np.asarray([reference.step(point) for point in raw])
     if not filter_grippers:
         expected[:, 7::8] = raw[:, 7::8]
         np.testing.assert_array_equal(output[:, 7::8], raw[:, 7::8])
@@ -533,27 +528,6 @@ def test_one_euro_joint_independence_and_reset():
     lowpass.reset_state([3.0, -1.0])
     np.testing.assert_array_equal(lowpass.derivative, [0.0, 0.0])
     np.testing.assert_array_equal(lowpass.step([3.0, -1.0]), [3.0, -1.0])
-
-
-def test_zero_phase_has_no_interior_phase_shift_or_repeated_filtering():
-    lowpass = BiquadLowpass(250, 15)
-    t = np.arange(400) / 250
-    positions = np.sin(2 * np.pi * 2 * t)[:, None].astype(np.float32)
-    original = positions.copy()
-    expected = _zero_phase_commands(positions, lowpass, [])
-    parts = []
-    for start in range(0, 250, 50):
-        future = _zero_phase_commands(positions[start:], lowpass,
-                                      list(positions[max(0, start - 50):start]))
-        parts.append(future[:50])
-    np.testing.assert_allclose(np.concatenate(parts), expected[:250], atol=2e-6)
-    np.testing.assert_array_equal(positions, original)
-    assert lowpass.x1 is lowpass.y1 is None
-    correlations = [np.corrcoef(expected[60:340, 0], positions[60 + s:340 + s, 0])[0, 1]
-                    for s in range(-10, 11)]
-    assert np.argmax(correlations) == 10
-    for count in (1, 2):
-        np.testing.assert_allclose(_zero_phase_commands(np.ones((count, 16)), lowpass, []), 1)
 
 
 # --- inputs and outputs -------------------------------------------------------

@@ -104,9 +104,8 @@ def test_non_object_values_name_the_variable(raw):
         config.load({"EXECUTOR": raw})
 
 
-@pytest.mark.parametrize("filter_mode", ["causal", "zero-phase"])
-def test_biquad_cutoff_must_be_below_half_the_control_rate(filter_mode):
-    raw = {"upsample": True, "filter_mode": filter_mode, "filter_cutoff_hz": 125}
+def test_biquad_cutoff_must_be_below_half_the_control_rate():
+    raw = {"upsample": True, "filter_mode": "causal", "filter_cutoff_hz": 125}
     with pytest.raises(config.ConfigError, match="less than half control_hz"):
         config.load({"EXECUTOR": json.dumps(raw)})
     raw["control_hz"] = 500
