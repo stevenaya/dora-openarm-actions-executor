@@ -103,8 +103,11 @@ spaced.
 With `upsample`, PCHIP is rebuilt for each chunk with the row times as knots and
 sampled on the control grid. The grid points are the multiples of
 `1 / control_hz` on the wall clock, whatever the arrival time, so the command
-period stays fixed across handoffs: a plan starts on the grid point the old plan
-has not commanded yet, else on the next one (at most one period after adoption).
+period stays fixed across handoffs. A due command of the old plan is sent before
+a new plan is built, and the new plan starts on the first grid point that leaves
+time to build it (measured at run time) and that the old plan has not commanded:
+normally the next one. A chunk whose plan would not be ready before a command
+less than half a period away waits until that command is out.
 An untimed chunk puts its first row on that point. PCHIP preserves
 per-joint shape and does not force endpoint velocities to zero. The last sample
 holds the exact final pose without extrapolation, at most one period after the
@@ -187,7 +190,7 @@ struct; keys that do not apply are absent rather than null.
 | `plan_positions` | list of list of float | `adopted` | The plan's post-blend, **pre-filter** targets, one row per time. |
 | `blend_policy_points` | int | `adopted` | How many of the chunk's own time points fall inside the blend window, ends included; 0 without blending. |
 
-- `adopted` is sent with the first command of the adopted trajectory;
+- `adopted` is sent right after the first command of the adopted trajectory;
   `timestamp_ns` is the time of the plan's first row.
 - `rejected` carries no plan: the active one stays as its own `adopted` receipt
   described it. `timestamp_ns` is the moment of rejection. An `episode changed`

@@ -175,6 +175,26 @@ def _qpos_output(position):
     )
 
 
+def _receipt_array(value, plan, extra):
+    """Build one receipt; a plan goes in from its arrays, without Python lists."""
+    fields = {name: pa.array([item]) for name, item in value.items()}
+    if plan is not None:
+        rows, width = plan.positions.shape
+        whole = np.array([0, rows], dtype=np.int32)
+        fields["plan_timestamps_ns"] = pa.ListArray.from_arrays(
+            whole, pa.array(plan.times_ns)
+        )
+        fields["plan_positions"] = pa.ListArray.from_arrays(
+            whole,
+            pa.ListArray.from_arrays(
+                np.arange(0, rows * width + 1, width, dtype=np.int32),
+                pa.array(plan.positions.reshape(-1).astype(np.float64)),
+            ),
+        )
+    fields.update((name, pa.array([item])) for name, item in extra.items())
+    return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
+
+
 def _zero_phase_commands(positions, lowpass, history):
     """Filter known future points with raw past context, never feeding outputs back."""
     context = np.concatenate((np.asarray(history), positions)) if history else positions
@@ -213,8 +233,10 @@ async def _main_executor(node, action_queue, command_queue, settings):
     enabled = False
     lowpass = None
     filter_history = filtered_positions = None
+    command_metadata = {}
+    build_ns = 0
 
-    def receipt(metadata, status, timestamp_ns, **extra):
+    def receipt(metadata, status, timestamp_ns, plan=None, **extra):
         # One message per chunk event. Keys that do not apply are left out, so
         # Arrow never sees a None inside the struct.
         value = {
@@ -224,12 +246,11 @@ async def _main_executor(node, action_queue, command_queue, settings):
         }
         if "executor_received_timestamp_ns" in metadata:
             value["received_timestamp_ns"] = metadata["executor_received_timestamp_ns"]
-        value.update(extra)
         # The receipt belongs to its chunk's episode, whatever runs by now.
         attempt_id = metadata.get("episode_attempt_id", scheduler.attempt_id)
         node.send_output(
             "receipt",
-            pa.array([value]),
+            _receipt_array(value, plan, extra),
             {} if attempt_id is None else {"episode_attempt_id": attempt_id},
         )
 
@@ -237,6 +258,53 @@ async def _main_executor(node, action_queue, command_queue, settings):
         print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
         if reason != "episode changed":
             receipt(metadata, "rejected", time.time_ns(), rejection_reason=reason)
+
+    def send_due():
+        """Send the active plan's command if its grid point has come."""
+        next_ns = scheduler.next_timestamp_ns
+        if next_ns is None or time.time_ns() < next_ns:
+            return
+        active, i_step = scheduler.active, scheduler.cursor
+        position = active.positions[i_step]
+        if lowpass is not None:
+            if filter_mode == "zero-phase":
+                filter_history.append(position.copy())
+                position = filtered_positions[i_step]
+            else:
+                position = lowpass.step(position)
+            if not filter_grippers:
+                position[7::8] = active.positions[i_step, 7::8]
+        output_metadata = {**command_metadata, "timestamp": time.time_ns()}
+        if (
+            scheduler.blended_chunk_id is not None
+            and i_step < scheduler.blend_steps
+        ):
+            output_metadata["blended_chunk_id"] = scheduler.blended_chunk_id
+        offset = 0
+        for arm in ("right", "left"):
+            if arm in arms:
+                node.send_output(
+                    f"move_position_{arm}",
+                    _qpos_output(position[offset : offset + 8]),
+                    output_metadata,
+                )
+                offset += 8
+        scheduler.cursor += 1
+        if i_step == 0:
+            # After the command, so that building the receipt never delays it.
+            # RTC consumes pre-filter targets; filtering the prior again causes drift.
+            receipt(
+                active.metadata,
+                "adopted",
+                active.times_ns[0],
+                plan=active,
+                blend_policy_points=scheduler.blend_policy_points,
+            )
+        if (scheduler.cursor == len(active.positions)
+                and active.metadata.get("inference_mode") == "stop-and-go"):
+            # Both arms' final commands have been sent. Hold those targets until
+            # the next chunk; this is not a physical joint-settling acknowledgement.
+            receipt(active.metadata, "completed", time.time_ns())
 
     while True:
         if (
@@ -270,13 +338,21 @@ async def _main_executor(node, action_queue, command_queue, settings):
                 if reason:
                     reject(chunk.metadata, reason)
 
+        # The old plan's due command goes out before any new plan is built.
+        send_due()
         now_ns = time.time_ns()
-        chunk, reason = scheduler.take(now_ns)
+        # Waiting for the next command only helps while it is less than half a period away.
+        chunk, reason = scheduler.take(now_ns, min(build_ns, control_interval // 2))
         if reason:
             reject(chunk.metadata, reason)
         elif chunk is not None:
             scheduler.adopt(
-                chunk, now_ns, mode, duration_ns, control_interval if use_upsample else None
+                chunk,
+                now_ns,
+                mode,
+                duration_ns,
+                control_interval if use_upsample else None,
+                build_ns,
             )
             if use_filter and lowpass is None:
                 if filter_mode == "one-euro":
@@ -314,50 +390,11 @@ async def _main_executor(node, action_queue, command_queue, settings):
                     command_metadata["executor_received_timestamp_ns"] = chunk.metadata[
                         "executor_received_timestamp_ns"
                     ]
-
-        next_ns = scheduler.next_timestamp_ns
-        if next_ns is not None and now_ns >= next_ns:
-            active, i_step = scheduler.active, scheduler.cursor
-            if i_step == 0:
-                receipt(
-                    active.metadata,
-                    "adopted",
-                    active.times_ns[0],
-                    plan_timestamps_ns=active.times_ns.tolist(),
-                    # RTC consumes pre-filter targets; filtering the prior again causes drift.
-                    plan_positions=active.positions.tolist(),
-                    blend_policy_points=scheduler.blend_policy_points,
-                )
-            position = active.positions[i_step]
-            if lowpass is not None:
-                if filter_mode == "zero-phase":
-                    filter_history.append(position.copy())
-                    position = filtered_positions[i_step]
-                else:
-                    position = lowpass.step(position)
-                if not filter_grippers:
-                    position[7::8] = active.positions[i_step, 7::8]
-            output_metadata = {**command_metadata, "timestamp": time.time_ns()}
-            if (
-                scheduler.blended_chunk_id is not None
-                and i_step < scheduler.blend_steps
-            ):
-                output_metadata["blended_chunk_id"] = scheduler.blended_chunk_id
-            offset = 0
-            for arm in ("right", "left"):
-                if arm in arms:
-                    node.send_output(
-                        f"move_position_{arm}",
-                        _qpos_output(position[offset : offset + 8]),
-                        output_metadata,
-                    )
-                    offset += 8
-            scheduler.cursor += 1
-            if (scheduler.cursor == len(active.positions)
-                    and active.metadata.get("inference_mode") == "stop-and-go"):
-                # Both arms' final commands have been sent. Hold those targets until
-                # the next chunk; this is not a physical joint-settling acknowledgement.
-                receipt(active.metadata, "completed", time.time_ns())
+            # How long building a plan takes here: rises at once, falls slowly.
+            elapsed_ns = time.time_ns() - now_ns
+            build_ns = max(elapsed_ns, (9 * build_ns + elapsed_ns) // 10)
+            # A plan whose first grid point has already come starts right away.
+            send_due()
 
         deadlines = []
         if scheduler.next_timestamp_ns is not None:

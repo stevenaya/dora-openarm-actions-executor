@@ -189,10 +189,17 @@ class TrajectoryScheduler:
         self.pending = chunk
         return None
 
-    def take(self, now_ns):
-        """Return a due chunk or a rejection; an invalid result leaves the old plan active."""
+    def take(self, now_ns, lead_ns=0):
+        """Return a due chunk or a rejection; an invalid result leaves the old plan active.
+
+        Building a plan takes about `lead_ns`. A chunk whose plan would not be
+        ready before the old plan's next command waits until that command is out.
+        """
         chunk = self.pending
         if chunk is None or now_ns < chunk.takeover_ns:
+            return None, None
+        due = self.next_timestamp_ns
+        if lead_ns and due is not None and now_ns + lead_ns > due:
             return None, None
         self.pending = None
         if chunk.deadline_ns is not None and now_ns > chunk.deadline_ns:
@@ -201,7 +208,7 @@ class TrajectoryScheduler:
             return chunk, "selected window expired"
         return chunk, None
 
-    def adopt(self, chunk, now_ns, mode, duration_ns, step_ns=None):
+    def adopt(self, chunk, now_ns, mode, duration_ns, step_ns=None, lead_ns=0):
         """Place the chunk on the wall clock, then apply only the selected handoff.
 
         `blend` mixes the old plan into the head of the new one. `switch` with
@@ -210,11 +217,14 @@ class TrajectoryScheduler:
 
         With `step_ns` the trajectory is resampled on the control grid, whose
         points are the multiples of `step_ns` whatever the arrival time: the
-        plan starts on the grid point the old plan still owes, else on the next
-        one. Without it the plan starts now and each remaining row keeps its
-        own time point.
+        plan starts on the first grid point that is at least `lead_ns` (the
+        time building it takes) away and that the old plan has not commanded.
+        Without it the plan starts now and each remaining row keeps its own
+        time point.
         """
-        start_ns = now_ns if step_ns is None else self._grid_start(now_ns, step_ns)
+        start_ns = (
+            now_ns if step_ns is None else self._grid_start(now_ns + lead_ns, step_ns)
+        )
         knots = chunk.times_ns if chunk.timed else start_ns + chunk.times_ns
         old = self.active
         # A handoff needs an old plan that is still running in the same episode.
@@ -257,13 +267,12 @@ class TrajectoryScheduler:
             self.attempt_id = attempt
         self.cursor = 0
 
-    def _grid_start(self, now_ns, step_ns):
-        """First grid point of a plan adopted now: never one already commanded."""
-        point = now_ns // step_ns * step_ns
-        due = self.next_timestamp_ns
-        if point == now_ns or (due is not None and due <= now_ns):
-            return point
-        return point + step_ns
+    def _grid_start(self, ready_ns, step_ns):
+        """First grid point at or after `ready_ns` that the old plan has not commanded."""
+        start = -(-ready_ns // step_ns) * step_ns
+        if self.active is not None and self.cursor:
+            start = max(start, int(self.active.times_ns[self.cursor - 1]) + step_ns)
+        return start
 
     @property
     def next_timestamp_ns(self):

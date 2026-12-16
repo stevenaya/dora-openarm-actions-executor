@@ -91,11 +91,13 @@ def test_first_row_ahead_waits_while_the_old_trajectory_continues(monkeypatch, u
     ], mode="switch", upsample=upsample, filter_mode="off")
 
     # The old plan keeps running until the new chunk's first row is due.
-    assert max(offsets(result, "old")) < 20 and len(offsets(result, "old")) >= 3
+    assert len(offsets(result, "old")) >= 3
     new = result.commands(chunk_id="new")
     if upsample:
-        assert offsets(result, "new") == [20, 24, 28, 32, 36, 40]
-        # The plan starts on the old plan's point, then follows the rows after 20 ms.
+        # The command due at 20 ms is still the old plan's; the new one starts a period later.
+        assert max(offsets(result, "old")) == 20
+        assert offsets(result, "new") == [24, 28, 32, 36, 40]
+        # The plan starts on the old plan's point, then follows the rows after it.
         first, *_, at_32, at_36, last = [v for _, v in new]
         assert (first, last) == (100, 4) and 3 <= at_32 <= at_36 <= 4
     else:
@@ -104,7 +106,7 @@ def test_first_row_ahead_waits_while_the_old_trajectory_continues(monkeypatch, u
     old_plan, new_plan = result.receipts
     assert (old_plan["chunk_id"], new_plan["chunk_id"]) == ("old", "new")
     assert new_plan["status"] == "adopted"
-    assert new_plan["timestamp_ns"] == T0 + 20 * MS
+    assert new_plan["timestamp_ns"] == T0 + (24 if upsample else 20) * MS
     assert new_plan["received_timestamp_ns"] == T0 + 2 * MS
     assert new_plan["plan_timestamps_ns"] == [t for t, _ in new]
 
@@ -232,9 +234,9 @@ def test_every_adopted_chunk_publishes_its_plan_and_receipt(monkeypatch):
         }
         assert np.asarray(receipt["plan_positions"]).shape == (2, 16)
         assert metadata == {"episode_attempt_id": "attempt"}
-    # The receipt precedes the first command of its chunk.
+    # The receipt follows the first command of its chunk, so building it delays nothing.
     names = [name for name, _, _ in result.outputs]
-    assert names[:3] == ["receipt", "move_position_right", "move_position_left"]
+    assert names[:3] == ["move_position_right", "move_position_left", "receipt"]
 
 
 def test_chunk_without_an_id_still_gets_a_receipt(monkeypatch):
@@ -389,8 +391,8 @@ def test_stop_and_go_completion_follows_the_final_commands(monkeypatch, points, 
     assert [r["status"] for r in result.receipts] == ["adopted", "completed"]
     name, done, metadata = result.outputs[-1]
     assert name == "receipt" and metadata == {"episode_attempt_id": "attempt"}
-    assert [output[0] for output in result.outputs[-3:-1]] == [
-        "move_position_right", "move_position_left"]
+    commands = [output[0] for output in result.outputs if output[0] != "receipt"]
+    assert commands[-2:] == ["move_position_right", "move_position_left"]
     last_command_ns = result.commands()[-1][0]
     # Completion repeats no plan: only when the final commands went out.
     assert done == {"chunk_id": "chunk", "status": "completed",
