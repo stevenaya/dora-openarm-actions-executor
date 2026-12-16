@@ -48,9 +48,9 @@ def test_untimed_rows_are_commanded_at_their_own_offsets(monkeypatch):
     assert offsets(result) == [5, 15, 35, 40]
     assert values(result) == [0, 1, 2, 3]
     assert values(result, arm="left") == [0, 1, 2, 3]
-    (plan,) = result.plans
-    assert plan["row_timestamps_ns"] == [T0 + t * MS for t in (5, 15, 35, 40)]
-    assert plan["start_timestamp_ns"] == T0 + 5 * MS
+    (plan,) = result.receipts
+    assert plan["plan_timestamps_ns"] == [T0 + t * MS for t in (5, 15, 35, 40)]
+    assert plan["timestamp_ns"] == T0 + 5 * MS
     assert first_joint(plan).tolist() == [0, 1, 2, 3]
 
 
@@ -65,8 +65,8 @@ def test_untimed_upsampling_interpolates_over_the_row_times(monkeypatch):
     sent = values(result)
     np.testing.assert_allclose([sent[0], sent[2], sent[6]], [0, 1, 3], atol=1e-6)
     assert np.all(np.diff(sent) > 0)
-    (plan,) = result.plans
-    assert plan["row_timestamps_ns"] == [T0 + k * 4 * MS for k in range(7)]
+    (plan,) = result.receipts
+    assert plan["plan_timestamps_ns"] == [T0 + k * 4 * MS for k in range(7)]
     np.testing.assert_array_equal(first_joint(plan), np.asarray(sent, dtype=np.float32))
 
 
@@ -75,7 +75,7 @@ def test_single_row_chunk_is_commanded_once(monkeypatch):
         result = run(monkeypatch, [START, (T0, "actions", actions((7,), (0,)))],
                      upsample=upsample)
         assert result.commands() == [(T0, 7)]
-        assert result.plans[0]["row_timestamps_ns"] == [T0]
+        assert result.receipts[0]["plan_timestamps_ns"] == [T0]
 
 
 # --- absolute time points -----------------------------------------------------
@@ -101,12 +101,12 @@ def test_timed_takeover_waits_while_the_old_trajectory_continues(monkeypatch, up
     else:
         assert offsets(result, "new") == [20, 30, 40]
         assert [v for _, v in new] == [2, 3, 4]
-    old_plan, new_plan = result.plans
+    old_plan, new_plan = result.receipts
     assert (old_plan["chunk_id"], new_plan["chunk_id"]) == ("old", "new")
-    assert new_plan["execution_status"] == "adopted"
-    assert new_plan["feedback_timestamp_ns"] == T0 + 20 * MS
+    assert new_plan["status"] == "adopted"
+    assert new_plan["timestamp_ns"] == T0 + 20 * MS
     assert new_plan["received_timestamp_ns"] == T0 + 2 * MS
-    assert new_plan["row_timestamps_ns"] == [t for t, _ in new]
+    assert new_plan["plan_timestamps_ns"] == [t for t, _ in new]
 
 
 @pytest.mark.parametrize("upsample", [False, True])
@@ -125,8 +125,8 @@ def test_absolute_rows_without_takeover_start_on_receipt_and_skip_the_past(monke
         # One interpolated point on receipt, then each remaining row at its own time.
         assert offsets(result) == [25, 30, 40]
         np.testing.assert_allclose(values(result), [2.5, 3, 4], atol=1e-6)
-    (plan,) = result.plans
-    assert plan["row_timestamps_ns"] == [t for t, _ in result.commands()]
+    (plan,) = result.receipts
+    assert plan["plan_timestamps_ns"] == [t for t, _ in result.commands()]
     np.testing.assert_allclose(first_joint(plan), values(result), atol=1e-6)
 
 
@@ -179,7 +179,7 @@ def test_blend_without_upsampling_reads_the_old_trajectory_by_time(monkeypatch):
     assert [m.get("blended_chunk_id") for m in new] == ["old", "old", "old"]
     assert {m["blend_duration_ns"] for m in new} == {40 * MS}
     assert {m["blend_policy_points"] for m in new} == {3}
-    assert first_joint(result.plans[-1]).tolist() == values(result, "new")
+    assert first_joint(result.receipts[-1]).tolist() == values(result, "new")
 
 
 def test_blend_duration_limits_the_window(monkeypatch):
@@ -231,78 +231,84 @@ def test_every_adopted_chunk_publishes_its_plan_and_receipt(monkeypatch):
                                       episode_attempt_id="attempt")),
     ])
 
-    plans = result.named("execution_plan")
-    assert [plan["sample_chunk_id"] for plan, _ in plans] == ["a", "b"]
-    for (plan, metadata), received in zip(plans, (T0 + MS, T0 + 50 * MS)):
-        assert plan == {
-            "chunk_id": plan["sample_chunk_id"],
-            "sample_chunk_id": plan["sample_chunk_id"],
-            "start_timestamp_ns": received,
-            "row_timestamps_ns": [received, received + 10 * MS],
-            "positions": plan["positions"],
-            "execution_status": "adopted",
-            "feedback_timestamp_ns": received,
+    receipts = result.named("receipt")
+    assert [receipt["chunk_id"] for receipt, _ in receipts] == ["a", "b"]
+    for (receipt, metadata), received in zip(receipts, (T0 + MS, T0 + 50 * MS)):
+        assert receipt == {
+            "chunk_id": receipt["chunk_id"],
+            "status": "adopted",
+            "timestamp_ns": received,
             "received_timestamp_ns": received,
+            "plan_timestamps_ns": [received, received + 10 * MS],
+            "plan_positions": receipt["plan_positions"],
+            "blend_policy_points": 0,
         }
-        assert np.asarray(plan["positions"]).shape == (2, 16)
+        assert np.asarray(receipt["plan_positions"]).shape == (2, 16)
         assert metadata == {"episode_attempt_id": "attempt"}
     # The receipt precedes the first command of its chunk.
     names = [name for name, _, _ in result.outputs]
-    assert names[:3] == ["execution_plan", "move_position_right", "move_position_left"]
+    assert names[:3] == ["receipt", "move_position_right", "move_position_left"]
 
 
 def test_chunk_without_an_id_still_gets_a_receipt(monkeypatch):
     event = actions((0, 1), (0, 5 * MS))
     del event["metadata"]["chunk_id"]
     result = run(monkeypatch, [START, (T0, "actions", event)])
-    (plan,) = result.plans
-    assert plan["chunk_id"] == plan["sample_chunk_id"] == ""
-    assert plan["execution_status"] == "adopted"
+    (receipt,) = result.receipts
+    assert receipt["chunk_id"] == "" and receipt["status"] == "adopted"
     (_, metadata), _ = result.named("move_position_right")
     assert set(metadata) == {"timestamp"}
 
 
-def test_execution_plan_arrow_types(monkeypatch):
+def test_receipt_arrow_types(monkeypatch):
     result = run(monkeypatch, [
         START,
-        # Expired: rejected while there is no plan yet.
+        # Expired: rejected while nothing has been adopted yet.
         (T0 + MS, "actions", actions((0, 1), (T0 - 100, T0 - 50))),
         (T0 + 2 * MS, "actions", actions((0, 1), (0, 10 * MS), inference_mode="stop-and-go")),
         (T0 + 50 * MS, "command", command("stop")),
     ])
-    sent = [value for name, value in result.arrays if name == "execution_plan"]
+    sent = [value for name, value in result.arrays if name == "receipt"]
 
-    rejected, adopted, completed, cleared = sent
+    # A lifecycle command publishes nothing.
+    rejected, adopted, completed = sent
     assert all(len(value) == 1 for value in sent)
-    assert cleared.to_pylist() == [None]
     common = {
         "chunk_id": pa.string(),
-        "sample_chunk_id": pa.string(),
-        "execution_status": pa.string(),
-        "feedback_timestamp_ns": pa.int64(),
+        "status": pa.string(),
+        "timestamp_ns": pa.int64(),
         "received_timestamp_ns": pa.int64(),
-    }
-    filled = {
-        **common,
-        "start_timestamp_ns": pa.int64(),
-        "row_timestamps_ns": pa.list_(pa.int64()),
-        "positions": pa.list_(pa.list_(pa.float64())),
     }
 
     def fields(value):
         return {field.name: field.type for field in value.type}
 
-    assert fields(adopted) == filled
-    assert fields(completed) == {**filled, "completed_timestamp_ns": pa.int64()}
-    assert fields(rejected) == {
+    # One recorder table holds all three: a shared key never changes its type.
+    assert fields(adopted) == {
         **common,
-        "row_timestamps_ns": pa.list_(pa.null()),
-        "positions": pa.list_(pa.null()),
-        "rejection_reason": pa.string(),
+        "plan_timestamps_ns": pa.list_(pa.int64()),
+        "plan_positions": pa.list_(pa.list_(pa.float64())),
+        "blend_policy_points": pa.int64(),
     }
+    assert fields(completed) == common
+    assert fields(rejected) == {**common, "rejection_reason": pa.string()}
     # No key is ever present with a null value.
-    for value in (rejected, adopted, completed):
+    for value in sent:
         assert None not in value.to_pylist()[0].values()
+
+
+def test_adopted_receipt_counts_the_blended_policy_points(monkeypatch):
+    result = run(monkeypatch, [
+        START,
+        (T0, "actions", actions((0, 2, 4, 6), [t * MS for t in (0, 20, 40, 60)], chunk_id="old")),
+        (T0 + 30 * MS, "actions", actions((10, 10, 10), [t * MS for t in (0, 10, 40)])),
+    ], mode="blend", blend_duration_ms=10)
+
+    old, new = result.receipts
+    assert (old["blend_policy_points"], new["blend_policy_points"]) == (0, 2)
+    (metadata,) = [m for _, m in result.named("move_position_right")
+                   if m["chunk_id"] == "new"][:1]
+    assert metadata["blend_policy_points"] == 2
 
 
 def test_rejections_publish_a_receipt_and_keep_the_node_running(monkeypatch):
@@ -321,8 +327,8 @@ def test_rejections_publish_a_receipt_and_keep_the_node_running(monkeypatch):
                                       takeover_timestamp_ns=T0 + 40 * MS)),
     ])
 
-    receipts = [(p["sample_chunk_id"], p["execution_status"], p.get("rejection_reason"))
-                for p in result.plans]
+    receipts = [(r["chunk_id"], r["status"], r.get("rejection_reason"))
+                for r in result.receipts]
     assert receipts == [
         ("expired", "rejected", "selected window expired"),
         ("not-increasing", "rejected",
@@ -333,16 +339,32 @@ def test_rejections_publish_a_receipt_and_keep_the_node_running(monkeypatch):
         ("good", "adopted", None),
         ("late", "rejected", "late beyond tolerance"),
     ]
-    # Before any adoption a rejection carries an empty plan; afterwards the active one.
-    assert result.plans[0]["chunk_id"] == "" and result.plans[0]["positions"] == []
-    assert result.plans[0]["row_timestamps_ns"] == []
-    assert "start_timestamp_ns" not in result.plans[0]
-    assert result.plans[0]["received_timestamp_ns"] == T0 + 10 * MS
-    assert result.plans[0]["feedback_timestamp_ns"] == T0 + 10 * MS
-    assert result.plans[-1]["chunk_id"] == "good"
-    assert first_joint(result.plans[-1]).tolist() == [5, 6]
+    # A rejection names its own chunk and repeats no plan.
+    expired, late = result.receipts[0], result.receipts[-1]
+    assert expired["timestamp_ns"] == expired["received_timestamp_ns"] == T0 + 10 * MS
+    assert late["timestamp_ns"] == late["received_timestamp_ns"] == T0 + 48 * MS
+    for receipt in (expired, late):
+        assert "plan_positions" not in receipt and "plan_timestamps_ns" not in receipt
+    assert first_joint(result.receipts[-2]).tolist() == [5, 6]
     # Only the valid chunk moved the arms.
     assert values(result) == [5, 6] and offsets(result) == [23, 28]
+
+
+def test_receipt_names_the_episode_of_its_own_chunk(monkeypatch):
+    # A task change arrives on the action stream; its first chunk is rejected before
+    # anything of the new attempt was adopted. The policy node only accepts receipts
+    # of its current attempt, so this one must not carry the executor's old attempt.
+    result = run(monkeypatch, [
+        (T0, "command", command("start", episode_attempt_id="a")),
+        (T0, "actions", actions((0,) * 5, [10 * MS * i for i in range(5)], chunk_id="a",
+                                episode_attempt_id="a")),
+        (T0 + 15 * MS, "actions", actions((1, 2), (T0, T0 + 5 * MS), chunk_id="b",
+                                          episode_attempt_id="b")),
+    ])
+    assert [(r["chunk_id"], r["status"], m) for r, m in result.named("receipt")] == [
+        ("a", "adopted", {"episode_attempt_id": "a"}),
+        ("b", "rejected", {"episode_attempt_id": "b"}),
+    ]
 
 
 def test_episode_changed_rejection_sends_nothing(monkeypatch, capsys):
@@ -377,23 +399,24 @@ def test_stop_and_go_completion_follows_the_final_commands(monkeypatch, points, 
                                 inference_mode="stop-and-go")),
     ], mode="switch", upsample=upsample, filter_mode="off")
 
-    assert [p["execution_status"] for p in result.plans] == ["adopted", "completed"]
+    assert [r["status"] for r in result.receipts] == ["adopted", "completed"]
     name, done, metadata = result.outputs[-1]
-    assert name == "execution_plan" and metadata == {"episode_attempt_id": "attempt"}
+    assert name == "receipt" and metadata == {"episode_attempt_id": "attempt"}
     assert [output[0] for output in result.outputs[-3:-1]] == [
         "move_position_right", "move_position_left"]
-    assert done["chunk_id"] == done["sample_chunk_id"] == "chunk"
     last_command_ns = result.commands()[-1][0]
-    assert done["completed_timestamp_ns"] == done["feedback_timestamp_ns"] == last_command_ns
+    # Completion repeats no plan: only when the final commands went out.
+    assert done == {"chunk_id": "chunk", "status": "completed",
+                    "timestamp_ns": last_command_ns, "received_timestamp_ns": T0}
     assert last_command_ns - T0 >= (points - 1) * 10 * MS
-    assert "completed_timestamp_ns" not in result.plans[0]
+    assert result.receipts[0]["timestamp_ns"] == T0
     for arm in ("right", "left"):
         np.testing.assert_allclose(values(result, arm=arm)[-1], points - 1)
 
 
 def test_only_stop_and_go_reports_completion(monkeypatch):
     result = run(monkeypatch, [START, (T0, "actions", actions((0, 1), (0, 5 * MS)))])
-    assert [p["execution_status"] for p in result.plans] == ["adopted"]
+    assert [r["status"] for r in result.receipts] == ["adopted"]
 
 
 def test_expired_stop_and_go_chunk_rejects_instead_of_deadlocking(monkeypatch):
@@ -403,10 +426,10 @@ def test_expired_stop_and_go_chunk_rejects_instead_of_deadlocking(monkeypatch):
                                      takeover_timestamp_ns=1, episode_attempt_id="attempt",
                                      inference_mode="stop-and-go")),
     ])
-    ((name, plan, metadata),) = result.outputs
-    assert name == "execution_plan" and metadata == {"episode_attempt_id": "attempt"}
-    assert plan["execution_status"] == "rejected" and plan["sample_chunk_id"] == "chunk"
-    assert plan["rejection_reason"] == "selected window expired"
+    ((name, receipt, metadata),) = result.outputs
+    assert name == "receipt" and metadata == {"episode_attempt_id": "attempt"}
+    assert receipt["status"] == "rejected" and receipt["chunk_id"] == "chunk"
+    assert receipt["rejection_reason"] == "selected window expired"
 
 
 @pytest.mark.parametrize("name", ["stop", "intervene", "quit"])
@@ -416,8 +439,8 @@ def test_cancel_mid_chunk_does_not_report_completion(monkeypatch, name):
         (T0, "actions", actions((0, 1, 2), (0, 10 * MS, 20 * MS), inference_mode="stop-and-go")),
         (T0 + 5 * MS, "command", command(name)),
     ])
-    assert result.plans[0]["execution_status"] == "adopted" and result.plans[-1] is None
-    assert len(result.plans) == 2 and values(result) == [0]
+    assert [r["status"] for r in result.receipts] == ["adopted"]
+    assert values(result) == [0]
 
 
 def test_stop_clears_a_future_handoff(monkeypatch):
@@ -430,7 +453,7 @@ def test_stop_clears_a_future_handoff(monkeypatch):
         (T0 + 100 * MS, "command", command("stop")),
     ])
     assert {metadata["chunk_id"] for _, metadata in result.named("move_position_right")} == {"old"}
-    assert [None if p is None else p["execution_status"] for p in result.plans] == ["adopted", None]
+    assert [(r["chunk_id"], r["status"]) for r in result.receipts] == [("old", "adopted")]
 
 
 # --- filters ------------------------------------------------------------------
@@ -440,11 +463,11 @@ def test_filter_mode_off_sends_the_plan_unchanged(monkeypatch):
     result = run(monkeypatch, [
         START, (T0, "actions", actions((0, 1, 1, 0, 0), [33_333_333 * i for i in range(5)])),
     ], upsample=True, filter_mode="off")
-    (plan,) = result.plans
+    (plan,) = result.receipts
     sent = np.asarray([value["qpos"] for value, _ in result.named("move_position_right")],
                       dtype=np.float32)
     assert len(sent) > 5
-    np.testing.assert_array_equal(sent, np.asarray(plan["positions"], dtype=np.float32)[:, :8])
+    np.testing.assert_array_equal(sent, np.asarray(plan["plan_positions"], dtype=np.float32)[:, :8])
 
 
 def test_filter_without_upsampling_is_disabled_with_a_warning(monkeypatch, capsys):
@@ -468,7 +491,7 @@ def test_feedback_stays_raw_while_final_output_is_filtered(
         filter_q=0.6, one_euro_min_cutoff_hz=5, one_euro_beta=0.5, one_euro_d_cutoff_hz=1,
         filter_grippers=filter_grippers)
 
-    raw = np.asarray(result.plans[0]["positions"], dtype=np.float32)
+    raw = np.asarray(result.receipts[0]["plan_positions"], dtype=np.float32)
     assert raw.shape == (35, 8 * len(arms))
     output = np.concatenate(
         [[value["qpos"] for value, _ in result.named(f"move_position_{arm}")] for arm in arms],
@@ -602,15 +625,13 @@ def test_task_switch_clears_pending_old_chunk_without_arm_restart(capsys):
 
     async def scenario():
         action_queue, command_queue = asyncio.Queue(maxsize=1), asyncio.Queue()
-        first, accepted, restarted, next_accepted = (asyncio.Event() for _ in range(4))
-        outputs, plans = [], []
+        first, accepted, next_accepted = (asyncio.Event() for _ in range(3))
+        outputs, receipts = [], []
 
         class Node:
             def send_output(self, name, value, metadata):
-                if name == "execution_plan":
-                    plans.append((value[0].as_py(), metadata))
-                    if value[0].as_py() is None and metadata.get("episode_attempt_id") == "c":
-                        restarted.set()
+                if name == "receipt":
+                    receipts.append((value[0].as_py(), metadata))
                 elif name == "move_position_right":
                     outputs.append(metadata["chunk_id"])
                     {"a": first, "b": accepted, "c": next_accepted}[metadata["chunk_id"]].set()
@@ -633,10 +654,11 @@ def test_task_switch_clears_pending_old_chunk_without_arm_restart(capsys):
             assert set(outputs) == {"a"}  # Keep the active plan, never adopt old pending work.
             await asyncio.wait_for(accepted.wait(), 1)
             assert set(outputs) == {"a", "b"}
-            assert plans[-1][0]["chunk_id"] == "b" and plans[-1][1]["episode_attempt_id"] == "b"
-            assert plans[-1][0]["positions"][0][0] == 1  # New task is reset, not blended with A.
+            receipt, metadata = receipts[-1]
+            assert receipt["chunk_id"] == "b" and metadata["episode_attempt_id"] == "b"
+            assert receipt["plan_positions"][0][0] == 1  # New task is reset, not blended with A.
             command_queue.put_nowait(command("start", episode_attempt_id="c"))
-            await asyncio.wait_for(restarted.wait(), 1)
+            await asyncio.sleep(.02)  # Start publishes nothing; give the loop time to apply it.
             count = len(outputs)
             action_queue.put_nowait(steady(3, 3, chunk_id="old-late", based_on_chunk_id="",
                                            reset=True, episode_attempt_id="b"))
@@ -645,8 +667,9 @@ def test_task_switch_clears_pending_old_chunk_without_arm_restart(capsys):
             action_queue.put_nowait(steady(2, 20, chunk_id="c", based_on_chunk_id="",
                                            reset=True, episode_attempt_id="c"))
             await asyncio.wait_for(next_accepted.wait(), 1)
-            assert plans[-1][0]["chunk_id"] == "c" and plans[-1][1]["episode_attempt_id"] == "c"
-            assert [plan["sample_chunk_id"] for plan, _ in plans if plan] == ["a", "b", "c"]
+            assert receipts[-1][1]["episode_attempt_id"] == "c"
+            assert [receipt["chunk_id"] for receipt, _ in receipts] == ["a", "b", "c"]
+            assert {receipt["status"] for receipt, _ in receipts} == {"adopted"}
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
