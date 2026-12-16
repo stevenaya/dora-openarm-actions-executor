@@ -15,7 +15,7 @@ A [Dora](https://dora-rs.ai/) node that executes joint-position action chunks fo
     - move_position_left
     - receipt
   env:
-    EXECUTOR: '{"upsample": true, "filter_mode": "causal", "blend_duration_ms": 100}'
+    EXECUTOR: '{"control_hz": 250, "filter_mode": "causal", "blend_duration_ms": 100}'
 ```
 
 The executor starts disabled. Send `start` to enable output;
@@ -34,11 +34,10 @@ environment variables. Restart the executor to change a setting.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `arms` | `["right", "left"]` | Active arms (`"right"`, `"left"`). |
-| `upsample` | `true` | Resample each chunk with PCHIP on the fixed `control_hz` grid. `false` commands the rows as they are, at their own times. |
-| `control_hz` | `250` | Command rate of the upsampled grid, and the filter sampling rate. Positive. |
-| `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it, continuing from its last points when `upsample` is on. |
+| `control_hz` | `250` | Command rate: each chunk is resampled with PCHIP on this fixed grid, which is also the filter sampling rate. Positive. `null` does not resample and commands the rows as they are, at their own times. |
+| `mode` | `"blend"` | `"blend"` mixes the old trajectory into the new one; `"switch"` replaces it, continuing from its last points when `control_hz` is set. |
 | `blend_duration_ms` | `null` | Blend length. `null` blends the whole overlap; `0` disables blending. |
-| `filter_mode` | `"causal"` | `"off"`, `"causal"` biquad, adaptive `"one-euro"`, or `"ewa"` exponential smoothing. `causal` and `one-euro` need `upsample`; without it only `ewa` and `off` are accepted. |
+| `filter_mode` | `"causal"` | `"off"`, `"causal"` biquad, adaptive `"one-euro"`, or `"ewa"` exponential smoothing. `causal` and `one-euro` need `control_hz`; without it only `ewa` and `off` are accepted. |
 | `filter_cutoff_hz` | `15` | Biquad cutoff. Positive, and below half `control_hz` when a biquad is active. |
 | `filter_q` | `0.5` | Biquad Q factor. Positive. |
 | `filter_grippers` | `true` | Filter grippers too; `false` keeps their pre-filter targets. |
@@ -76,7 +75,7 @@ Any other metadata is ignored.
 - **Untimed** (first entry == 0): offsets from zero. The chunk is played from its
   first row as soon as it is taken, row `i` at `start + row_timestamps_ns[i]`.
 
-With `upsample` the plan starts on the control grid, up to a period after the
+With `control_hz` the plan starts on the control grid, up to a period after the
 chunk is taken; `start` is that grid point. See [Execution](#execution).
 
 A chunk is rejected, without interrupting the current trajectory, when it is
@@ -102,7 +101,7 @@ new chunk -> validate -> wait for its first row -> place rows on the wall clock
 The row time points are the independent variable; rows need not be equally
 spaced.
 
-With `upsample`, PCHIP is rebuilt for each chunk with the row times as knots and
+With `control_hz`, PCHIP is rebuilt for each chunk with the row times as knots and
 sampled on the control grid. The grid points are the multiples of
 `1 / control_hz` on the wall clock, whatever the arrival time, so the command
 period stays fixed across handoffs. A due command of the old plan is sent before
@@ -116,7 +115,7 @@ holds the exact final pose without extrapolation, at most one period after the
 last time point. Interpolation guarantees apply before blending/filtering, not
 to physical motion.
 
-With `upsample` in `switch` mode, a chunk that takes over a running plan is
+With `control_hz` in `switch` mode, a chunk that takes over a running plan is
 interpolated together with that plan's end: the old plan's point on the starting
 grid point and the one a period earlier become the first knots, followed by the
 chunk's rows later than that point. The first command is therefore the old
@@ -124,7 +123,7 @@ plan's own point and the curve leaves it along the old direction; rows at or
 before the starting point are dropped. The first chunk of an episode, a reset
 chunk and a chunk after the old plan has finished use their own rows only.
 
-Without `upsample`, one point is commanded at adoption (the chunk's value at
+With `control_hz: null`, one point is commanded at adoption (the chunk's value at
 that instant, which is its first row for an untimed chunk) and then each
 remaining row at its own time point.
 
@@ -154,7 +153,7 @@ filtering for index 7 of each 8-value arm block (7 and 15 for bimanual input).
 Upsampling, blending and the published plan are unchanged.
 
 `ewa` is `y += ewa_alpha * (x - y)` per command. It knows no sample rate, so
-it also works without `upsample`; in turn its smoothing has no fixed cutoff
+it also works without `control_hz`; in turn its smoothing has no fixed cutoff
 frequency and depends on how far apart the commands are.
 
 `one-euro` follows the [author's reference algorithm](https://gery.casiez.net/1euro/)
@@ -165,7 +164,7 @@ cutoff/Q do not apply in this mode. Beta depends on position units, so tuning fo
 radians need not fit gripper units. A trial configuration, not a tuning guarantee:
 
 ```json
-{"upsample": true, "filter_mode": "one-euro", "one_euro_min_cutoff_hz": 5.0,
+{"filter_mode": "one-euro", "one_euro_min_cutoff_hz": 5.0,
  "one_euro_beta": 0.5, "one_euro_d_cutoff_hz": 1.0}
 ```
 

@@ -60,7 +60,7 @@ def test_untimed_upsampling_interpolates_over_the_row_times(monkeypatch):
     result = run(monkeypatch, [
         START,
         (T0, "actions", actions((0, 1, 3), (0, 8 * MS, 24 * MS))),
-    ], mode="switch", upsample=True, filter_mode="off")
+    ], mode="switch", control_hz=250, filter_mode="off")
 
     # A fixed 4 ms command period; the knots sit at 0, 8 and 24 ms, not at 0, 12, 24.
     assert offsets(result) == [0, 4, 8, 12, 16, 20, 24]
@@ -75,7 +75,7 @@ def test_untimed_upsampling_interpolates_over_the_row_times(monkeypatch):
 def test_single_row_chunk_is_commanded_once(monkeypatch):
     for upsample in (False, True):
         result = run(monkeypatch, [START, (T0, "actions", actions((7,), (0,)))],
-                     upsample=upsample)
+                     control_hz=250 if upsample else None)
         assert result.commands() == [(T0, 7)]
         assert result.receipts[0]["plan_timestamps_ns"] == [T0]
 
@@ -90,7 +90,7 @@ def test_first_row_ahead_waits_while_the_old_trajectory_continues(monkeypatch, u
         START,
         (T0, "actions", actions((100,) * 9, [8 * MS * i for i in range(9)], chunk_id="old")),
         (T0 + 2 * MS, "actions", actions((2, 3, 4), rows, based_on_chunk_id="old")),
-    ], mode="switch", upsample=upsample, filter_mode="off")
+    ], mode="switch", control_hz=250 if upsample else None, filter_mode="off")
 
     # The old plan keeps running until the new chunk's first row is due.
     assert len(offsets(result, "old")) >= 3
@@ -119,7 +119,7 @@ def test_absolute_rows_without_takeover_start_on_receipt_and_skip_the_past(monke
     result = run(monkeypatch, [
         START,
         (T0 + 25 * MS, "actions", actions((0, 1, 2, 3, 4), rows)),
-    ], mode="switch", upsample=upsample, filter_mode="off")
+    ], mode="switch", control_hz=250 if upsample else None, filter_mode="off")
 
     if upsample:
         # Commands stay on the 4 ms grid: the first one waits for the next grid point.
@@ -190,7 +190,7 @@ def test_upsampled_handoff_on_the_control_grid(monkeypatch, mode):
         START,
         (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old")),
         (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS))),
-    ], mode=mode, upsample=True, filter_mode="off", blend_duration_ms=8)
+    ], mode=mode, control_hz=250, filter_mode="off", blend_duration_ms=8)
 
     # The new chunk arrives between two old ticks (8 and 12 ms) and takes the next
     # one, so the command period does not change at the handoff.
@@ -388,7 +388,7 @@ def test_stop_and_go_completion_follows_the_final_commands(monkeypatch, points, 
         (T0, "actions", actions(range(points), [10 * MS * i for i in range(points)],
                                 chunk_id="chunk", episode_attempt_id="attempt",
                                 inference_mode="stop-and-go")),
-    ], mode="switch", upsample=upsample, filter_mode="off")
+    ], mode="switch", control_hz=250 if upsample else None, filter_mode="off")
 
     assert [r["status"] for r in result.receipts] == ["adopted", "completed"]
     name, done, metadata = result.outputs[-1]
@@ -452,7 +452,7 @@ def test_stop_clears_a_future_handoff(monkeypatch):
 def test_filter_mode_off_sends_the_plan_unchanged(monkeypatch):
     result = run(monkeypatch, [
         START, (T0, "actions", actions((0, 1, 1, 0, 0), [33_333_333 * i for i in range(5)])),
-    ], upsample=True, filter_mode="off")
+    ], control_hz=250, filter_mode="off")
     (plan,) = result.receipts
     sent = np.asarray([value["qpos"] for value, _ in result.named("move_position_right")],
                       dtype=np.float32)
@@ -487,7 +487,7 @@ def test_feedback_stays_raw_while_final_output_is_filtered(
         START,
         (T0, "actions", actions((0, 1, 1, 0, 0), [33_333_333 * i for i in range(5)],
                                 width=8 * len(arms), reset=True)),
-    ], arms=arms, upsample=True, mode="switch", filter_mode=filter_mode, filter_cutoff_hz=8,
+    ], arms=arms, control_hz=250, mode="switch", filter_mode=filter_mode, filter_cutoff_hz=8,
         filter_q=0.6, one_euro_min_cutoff_hz=5, one_euro_beta=0.5, one_euro_d_cutoff_hz=1,
         filter_grippers=filter_grippers)
 
@@ -614,7 +614,7 @@ def test_task_switch_clears_pending_old_chunk_without_arm_restart(capsys):
         command_queue.put_nowait(command("start", episode_attempt_id="a"))
         task = asyncio.create_task(_main_executor(
             Node(), action_queue, command_queue,
-            Settings(arms=["right"], upsample=True, filter_mode="off", mode="blend")))
+            Settings(arms=["right"], control_hz=250, filter_mode="off", mode="blend")))
         try:
             await asyncio.sleep(0)
             action_queue.put_nowait(steady(0, 100, chunk_id="a", based_on_chunk_id="",

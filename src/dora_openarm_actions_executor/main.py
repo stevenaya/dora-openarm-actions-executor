@@ -32,6 +32,7 @@ from dora_openarm_actions_executor.trajectory import (
 QPOS_TYPE = pa.struct([("qpos", pa.list_(pa.float32()))])
 START_COMMANDS = {"start"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
+_POLL_NS = 4_000_000
 
 
 def _clear_queue(queue):
@@ -119,7 +120,12 @@ class _Executor:
 
     def __init__(self, node, settings):
         self.node, self.settings = node, settings
-        self.period_ns = int(1e9 / settings.control_hz)
+        # The control grid's period; None commands each row at its own time.
+        self.grid_ns = (
+            None if settings.control_hz is None else int(1e9 / settings.control_hz)
+        )
+        # How long the loop sleeps at most before it looks at its inputs again.
+        self.period_ns = self.grid_ns or _POLL_NS
         self.blend_ns = (
             None
             if settings.blend_duration_ms is None
@@ -240,7 +246,7 @@ class _Executor:
             now_ns,
             settings.mode,
             self.blend_ns,
-            self.period_ns if settings.upsample else None,
+            self.grid_ns,
             self.build_ns,
         )
         if chunk.metadata.get("reset") and self.lowpass is not None:
@@ -294,7 +300,7 @@ async def _main_executor(node, action_queue, command_queue, settings):
     print(
         f"actions-executor mode={settings.mode}, "
         f"blend_duration_ms={settings.blend_duration_ms}, "
-        f"upsample={settings.upsample}, {filters.describe(settings)}",
+        f"control_hz={settings.control_hz}, {filters.describe(settings)}",
         flush=True,
     )
     await _Executor(node, settings).run(action_queue, command_queue)
