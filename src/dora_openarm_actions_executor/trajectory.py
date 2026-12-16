@@ -91,9 +91,13 @@ class Chunk:
     times_ns: np.ndarray
     timed: bool
     metadata: dict
-    takeover_ns: int = 0  # earliest adoption: the first row's time, 0 = on arrival
     deadline_ns: int | None = None  # adopted later than this: rejected
     owner: object = None
+
+    @property
+    def takeover_ns(self):
+        """Earliest adoption: the first row's time for a timed chunk, else on arrival."""
+        return int(self.times_ns[0]) if self.timed else 0
 
     @classmethod
     def from_event(cls, event):
@@ -134,8 +138,6 @@ class Chunk:
             times,
             timed,
             metadata,
-            # A timed chunk takes over on arrival, or at its first row when that is ahead.
-            int(times[0]) if timed else 0,
             None if deadline is None else int(deadline),
             event,
         )
