@@ -12,7 +12,9 @@ from dora_openarm_actions_executor.config import Settings
 MS = 1_000_000
 # Unless a test names a control rate: each row at its own time, sent as it is.
 RAW = {"control_hz": None, "filter_mode": "off"}
-T0 = 1_700_000_000_000_000_000  # An epoch-sized instant: float64 cannot hold it exactly.
+T0 = (
+    1_700_000_000_000_000_000  # An epoch-sized instant: float64 cannot hold it exactly.
+)
 
 
 def actions(values, row_timestamps_ns, width=16, **metadata):
@@ -44,7 +46,11 @@ class Run:
 
     def named(self, name):
         """Return `(value, metadata)` of every output with this name."""
-        return [(value, metadata) for output, value, metadata in self.outputs if output == name]
+        return [
+            (value, metadata)
+            for output, value, metadata in self.outputs
+            if output == name
+        ]
 
     @property
     def receipts(self):

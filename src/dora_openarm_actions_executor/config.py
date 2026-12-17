@@ -59,7 +59,10 @@ class Settings(BaseModel):
                     f"filter_mode {self.filter_mode} needs control_hz; "
                     "without it use ewa or off"
                 )
-        elif self.filter_mode == "causal" and self.filter_cutoff_hz >= self.control_hz / 2:
+        elif (
+            self.filter_mode == "causal"
+            and self.filter_cutoff_hz >= self.control_hz / 2
+        ):
             raise ValueError("filter_cutoff_hz must be less than half control_hz")
         return self
 

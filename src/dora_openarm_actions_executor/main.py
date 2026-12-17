@@ -267,9 +267,9 @@ class _Executor:
                 blend_policy_points=scheduler.blend_policy_points,
             )
             if "executor_received_timestamp_ns" in chunk.metadata:
-                self.command_metadata["executor_received_timestamp_ns"] = chunk.metadata[
-                    "executor_received_timestamp_ns"
-                ]
+                self.command_metadata["executor_received_timestamp_ns"] = (
+                    chunk.metadata["executor_received_timestamp_ns"]
+                )
         # Rises at once, falls slowly.
         elapsed_ns = time.time_ns() - now_ns
         self.build_ns = max(elapsed_ns, (9 * self.build_ns + elapsed_ns) // 10)

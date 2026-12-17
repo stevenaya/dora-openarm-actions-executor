@@ -30,7 +30,11 @@ def test_settings_are_the_defaults_overridden_by_the_json_object():
         "one_euro_d_cutoff_hz": 1.0,
         "ewa_alpha": 0.5,
     }
-    assert config.load({}).model_dump() == config.load({"EXECUTOR": ""}).model_dump() == defaults
+    assert (
+        config.load({}).model_dump()
+        == config.load({"EXECUTOR": ""}).model_dump()
+        == defaults
+    )
     values = {
         "arms": ["left"],
         "control_hz": 500.0,
