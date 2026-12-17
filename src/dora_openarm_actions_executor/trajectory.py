@@ -242,15 +242,14 @@ class TrajectoryScheduler:
         )
         knots = chunk.times_ns if chunk.timed else start_ns + chunk.times_ns
         old = self.active
-        reset = bool(chunk.metadata.get("reset"))
         # Only a plan that is still running is joined. A finished one has left the
         # arm at rest on its last command, and the new chunk starts as it is.
-        running = old is not None and self.cursor < len(old.positions)
-        # A handoff also needs the chunk to follow the old plan.
-        handoff = running and not reset
+        join = None
+        if self.running:
+            join = "reset" if chunk.metadata.get("reset") else mode
         if step_ns is None:
             sample_ns, current = _policy_rows(knots, chunk.positions, start_ns)
-        elif mode == "switch" and handoff:
+        elif join == "switch":
             sample_ns, current = _control_grid(
                 *_continue_old(old, knots, chunk.positions, start_ns, step_ns),
                 start_ns, step_ns,
@@ -258,9 +257,9 @@ class TrajectoryScheduler:
         else:
             sample_ns, current = _control_grid(knots, chunk.positions, start_ns, step_ns)
         self.blend_steps = 0
-        if reset and running:
+        if join == "reset":
             old = _hold(old, self.cursor)
-        if running and (reset or mode == "blend"):
+        if join in ("blend", "reset"):
             current, self.blend_steps = _blend_trajectories(
                 old, sample_ns, current, duration_ns
             )
@@ -292,8 +291,11 @@ class TrajectoryScheduler:
         return start
 
     @property
+    def running(self):
+        """Whether the active plan still has commands to send."""
+        return self.active is not None and self.cursor < len(self.active.positions)
+
+    @property
     def next_timestamp_ns(self):
         """Next unsent command time, or None while holding the final command."""
-        if self.active is None or self.cursor >= len(self.active.positions):
-            return None
-        return int(self.active.times_ns[self.cursor])
+        return int(self.active.times_ns[self.cursor]) if self.running else None
