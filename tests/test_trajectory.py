@@ -17,7 +17,9 @@ def test_plan_starts_on_a_grid_point_it_can_make():
         (100, 0, 150),  # 100 is on the grid but already commanded
     ):
         scheduler = TrajectoryScheduler()
-        scheduler.adopt(chunk(times=(0, 100, 400), chunk_id="old"), T0, "switch", None, 50)
+        scheduler.adopt(
+            chunk(times=(0, 100, 400), chunk_id="old"), T0, "switch", None, 50
+        )
         scheduler.cursor = 3  # Grid points 0, 50 and 100 are out.
         scheduler.adopt(chunk((5, 6, 7)), T0 + now, "switch", None, 50, lead)
         assert scheduler.active.times_ns[:2].tolist() == [T0 + start, T0 + start + 50]

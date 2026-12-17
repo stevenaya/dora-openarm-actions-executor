@@ -47,7 +47,9 @@ def _continue_old(old, times_ns, positions, start_ns, step_ns):
         return times_ns, positions
     return (
         np.concatenate((lead, times_ns[later])),
-        np.concatenate((_interpolate(old.times_ns, old.positions, lead), positions[later])),
+        np.concatenate(
+            (_interpolate(old.times_ns, old.positions, lead), positions[later])
+        ),
     )
 
 
@@ -252,10 +254,13 @@ class TrajectoryScheduler:
         elif join == "switch":
             sample_ns, current = _control_grid(
                 *_continue_old(old, knots, chunk.positions, start_ns, step_ns),
-                start_ns, step_ns,
+                start_ns,
+                step_ns,
             )
         else:
-            sample_ns, current = _control_grid(knots, chunk.positions, start_ns, step_ns)
+            sample_ns, current = _control_grid(
+                knots, chunk.positions, start_ns, step_ns
+            )
         self.blend_steps = 0
         if join == "reset":
             old = _hold(old, self.cursor)
@@ -271,9 +276,11 @@ class TrajectoryScheduler:
         )
         # The chunk's own policy time points inside the blend window, ends included.
         self.blend_policy_points = (
-            int(np.count_nonzero(
-                (knots >= start_ns) & (knots <= start_ns + self.blend_duration_ns)
-            ))
+            int(
+                np.count_nonzero(
+                    (knots >= start_ns) & (knots <= start_ns + self.blend_duration_ns)
+                )
+            )
             if self.blend_steps
             else 0
         )
