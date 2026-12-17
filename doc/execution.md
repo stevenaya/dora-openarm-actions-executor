@@ -257,9 +257,9 @@ before filtering.
 
 #### Reset chunks
 
-A reset chunk (`reset: true`, or a new `episode_attempt_id`, see
-[section 5](#5-episodes)) was not computed from the running plan, so the two may
-be far apart where they meet. In **either mode**:
+A reset chunk (`reset: true`) was not computed from the running plan, so the two
+may be far apart where they meet. Only the policy node knows this, so only the
+chunk's own key says it. In **either mode**:
 
 1. The rest of the old plan is dropped. In its place stands a straight line:
    the last point the old plan commanded, held for ever.
@@ -332,10 +332,11 @@ A chunk rejected on arrival does not replace the pending chunk.
   `episode changed`, silently. This keeps late results of the previous episode
   out. If Start named no episode, nothing is fenced off.
 - **Once a plan is active:** a chunk naming a different episode is a task
-  switch. It is accepted and treated as a [reset chunk](#reset-chunks): the
-  active plan goes on until the new chunk is due, then stops where it is and the
-  new plan is blended in from there. From then on the executor's episode is the
-  new one.
+  switch. It is accepted and joined like any other chunk, and from then on the
+  executor's episode is the new one. The episode does not decide the join: the
+  policy node sends `reset: true` if the new episode starts afresh (see
+  [reset chunks](#reset-chunks)), or leaves it out and may name
+  `based_on_chunk_id` if it continues from the running plan.
 - Every receipt carries the episode of its own chunk, also when that chunk is
   rejected.
 

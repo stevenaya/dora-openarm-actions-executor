@@ -181,14 +181,14 @@ class TrajectoryScheduler:
         )
 
     def submit(self, chunk):
-        """Fence Start's first chunk, then accept task changes from the ordered action stream."""
+        """Fence Start's first chunk, then accept task changes from the ordered action stream.
+
+        A new episode on a running plan is joined like any other chunk: only the
+        chunk's own `reset` says that it was not computed from that plan.
+        """
         metadata = chunk.metadata
-        attempt = metadata.get("episode_attempt_id")
         if self.episode_changed(metadata):
             return "episode changed"
-        if attempt is not None and attempt != self.attempt_id:
-            metadata = {**metadata, "reset": True}
-            chunk = replace(chunk, metadata=metadata)
         current_id = (
             self.active.metadata.get("chunk_id", "") if self.active is not None else ""
         )

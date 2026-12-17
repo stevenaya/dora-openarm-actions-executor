@@ -100,11 +100,12 @@ def test_chunk_waits_for_its_first_row_while_the_old_plan_continues(monkeypatch)
 
 @pytest.mark.parametrize("mode", ["blend", "switch"])
 def test_reset_chunk_blends_in_from_the_last_command_held(monkeypatch, mode):
-    # A new episode on the action stream is a reset chunk: it was not computed from the old plan.
+    # The policy marks a chunk that was not computed from the old plan, here a new episode.
     events = [
         (T0, "command", command("start", episode_attempt_id="a")),
         (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old", episode_attempt_id="a")),
-        (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS), episode_attempt_id="b")),
+        (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS), episode_attempt_id="b",
+                                          reset=True)),
     ]
     result = run(monkeypatch, events, mode=mode, control_hz=250, filter_mode="off",
                  blend_duration_ms=8)
@@ -119,6 +120,15 @@ def test_reset_chunk_blends_in_from_the_last_command_held(monkeypatch, mode):
                  ewa_alpha=0.5, blend_duration_ms=0)
     before = values(result, "old")[-1]
     assert values(result, "new")[0] == pytest.approx(0.5 * before + 0.5 * 10)
+    # A new episode alone does not make a reset chunk: unmarked, it joins the old plan
+    # like a chunk of the same episode and may name that plan as its base.
+    events[2] = (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS), episode_attempt_id="b",
+                                                  based_on_chunk_id="old"))
+    result = run(monkeypatch, events, mode="blend", control_hz=250, filter_mode="off",
+                 blend_duration_ms=8)
+    np.testing.assert_allclose(values(result, "new")[:3], [1.2, 0.5 * 1.6 + 0.5 * 10, 10],
+                               atol=1e-5)
+    assert result.named("receipt")[-1][1] == {"episode_attempt_id": "b"}
 
 
 def test_chunk_after_a_finished_plan_starts_as_it_is_from_the_arm_at_rest(monkeypatch):
