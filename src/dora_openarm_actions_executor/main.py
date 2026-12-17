@@ -243,11 +243,10 @@ class _Executor:
             self.reject(chunk.metadata, reason)
         if reason or chunk is None:
             return
-        old = scheduler.active
         if (
             self.lowpass is not None
-            and old is not None
-            and scheduler.cursor == len(old.positions)
+            and scheduler.active is not None
+            and not scheduler.running
         ):
             # The old plan has finished: the arm rests on the last command sent.
             # Keep that position in the filter and drop its memory of the motion.
