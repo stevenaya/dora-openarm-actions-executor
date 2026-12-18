@@ -54,12 +54,12 @@ def test_without_a_control_rate_rows_are_commanded_at_their_own_times(monkeypatc
     )
     assert offsets(result) == [5, 15, 35, 40]
     assert values(result) == values(result, arm="left") == [0, 1, 2, 3]
-    # Absolute times with no plan before them: played whole, from the first row, on arrival.
+    # Absolute times: one interpolated point on arrival, the past skipped, the rest as given.
     result = run(
         monkeypatch, [START, (T0 + 25 * MS, "actions", actions((0, 1, 2, 3, 4), ROWS))]
     )
-    assert offsets(result) == [25, 35, 45, 55, 65]
-    np.testing.assert_allclose(values(result), [0, 1, 2, 3, 4], atol=1e-6)
+    assert offsets(result) == [25, 30, 40]
+    np.testing.assert_allclose(values(result), [2.5, 3, 4], atol=1e-6)
 
 
 def test_with_a_control_rate_the_chunk_is_resampled_on_its_grid(monkeypatch):
@@ -77,15 +77,15 @@ def test_with_a_control_rate_the_chunk_is_resampled_on_its_grid(monkeypatch):
     sent = values(result)
     np.testing.assert_allclose([sent[0], sent[2], sent[6]], [0, 1, 3], atol=1e-6)
     assert np.all(np.diff(sent) > 0)
-    # A chunk arriving between grid points starts on the next one.
+    # A chunk arriving between grid points starts on the next one; the past is skipped.
     result = run(
         monkeypatch,
         [START, (T0 + 25 * MS, "actions", actions((0, 1, 2, 3, 4), ROWS))],
         control_hz=250,
         filter_mode="off",
     )
-    assert offsets(result) == list(range(28, 69, 4))
-    np.testing.assert_allclose(values(result)[::5], [0, 2, 4], atol=1e-5)
+    assert offsets(result) == [28, 32, 36, 40]
+    np.testing.assert_allclose(values(result), [2.8, 3.2, 3.6, 4], atol=1e-5)
 
 
 # --- handing over to the next chunk ------------------------------------------
@@ -239,48 +239,16 @@ def test_chunk_after_a_finished_plan_starts_as_it_is_from_the_arm_at_rest(monkey
     )
 
 
-def test_timed_chunk_is_taken_up_where_the_arm_is_on_its_rows(monkeypatch):
-    def play(old_end, arrival, **settings):
-        return run(
-            monkeypatch,
-            [
-                START,
-                (T0, "actions", actions((0, 4), (0, old_end * MS), chunk_id="old")),
-                (
-                    T0 + arrival * MS,
-                    "actions",
-                    actions(
-                        (2, 3, 4, 5, 6), [T0 + t * MS for t in (20, 30, 40, 50, 60)]
-                    ),
-                ),
-            ],
-            **settings,
-        )
-
-    # The old plan still runs: the rows keep their times and the past is skipped.
-    result = play(40, 34)
-    assert offsets(result, "new") == [34, 40, 50, 60]
-    np.testing.assert_allclose(values(result, "new"), [3.4, 4, 5, 6], atol=1e-6)
-    # The old plan ended at 40 ms and the arm has waited since. The chunk goes on from
-    # its 40 ms row, moved later as a whole; being past its last row does not expire it.
-    result = play(40, 70)
-    assert offsets(result, "new") == [70, 80, 90]
-    np.testing.assert_allclose(values(result, "new"), [4, 5, 6], atol=1e-6)
-    # On the control grid the same, from the first grid point after arrival.
-    result = play(40, 70, control_hz=250, filter_mode="off")
-    assert offsets(result, "new") == list(range(72, 93, 4))
-    np.testing.assert_allclose(values(result, "new")[::5], [4, 6], atol=1e-5)
-    # An old plan that ended before the first row leaves nothing to skip.
-    result = play(10, 70)
-    assert offsets(result, "new") == [70, 80, 90, 100, 110]
-    assert values(result, "new") == [2, 3, 4, 5, 6]
-
-
 def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
     result = run(
         monkeypatch,
         [
             START,
+            (
+                T0 + 10 * MS,
+                "actions",
+                actions((0, 1), (T0, T0 + 5 * MS), chunk_id="expired"),
+            ),
             (T0 + 20 * MS, "actions", actions((0, 1), (0, 0), chunk_id="invalid")),
             (
                 T0 + 22 * MS,
@@ -288,49 +256,15 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
                 actions((0, 1), (0, 5), chunk_id="stale", based_on_chunk_id="gone"),
             ),
             (T0 + 23 * MS, "actions", actions((5, 6), (0, 5 * MS), chunk_id="good")),
-            # The plan runs and every row is already in the past.
-            (
-                T0 + 26 * MS,
-                "actions",
-                actions((0, 1), (T0, T0 + 5 * MS), chunk_id="expired"),
-            ),
-            # The plan runs and the chunk may be taken over at its 20 ms point at the latest.
-            (
-                T0 + 27 * MS,
-                "actions",
-                actions(
-                    (0, 1, 2),
-                    [T0 + t * MS for t in (10, 30, 50)],
-                    chunk_id="late",
-                    takeover_deadline_ns=T0 + 20 * MS,
-                ),
-            ),
-            # The plan ended at 28 ms, so this chunk would go on from its 28 ms point:
-            # at 48 ms that is in time for a 30 ms deadline, but not for a 25 ms one.
+            # Accepted until 45 ms but arriving at 48 ms.
             (
                 T0 + 48 * MS,
                 "actions",
                 actions(
                     (0, 1, 2),
-                    [T0 + t * MS for t in (10, 30, 50)],
-                    chunk_id="late at rest",
-                    takeover_deadline_ns=T0 + 25 * MS,
-                ),
-            ),
-            # The plan ended after this chunk's last row: nothing of it is left to play.
-            (
-                T0 + 49 * MS,
-                "actions",
-                actions((0, 1), (T0, T0 + 5 * MS), chunk_id="expired at rest"),
-            ),
-            (
-                T0 + 50 * MS,
-                "actions",
-                actions(
-                    (7, 8, 9),
-                    [T0 + t * MS for t in (10, 28, 38)],
-                    chunk_id="in time",
-                    takeover_deadline_ns=T0 + 30 * MS,
+                    [T0 + t * MS for t in (40, 50, 60)],
+                    chunk_id="late",
+                    takeover_deadline_ns=T0 + 45 * MS,
                 ),
             ),
         ],
@@ -338,6 +272,7 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
     assert [
         (r["chunk_id"], r["status"], r.get("rejection_reason")) for r in result.receipts
     ] == [
+        ("expired", "rejected", "selected window expired"),
         (
             "invalid",
             "rejected",
@@ -345,16 +280,11 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
         ),
         ("stale", "rejected", "execution plan changed"),
         ("good", "adopted", None),
-        ("expired", "rejected", "selected window expired"),
-        ("late", "rejected", "late beyond tolerance"),
         ("good", "completed", None),
-        ("late at rest", "rejected", "late beyond tolerance"),
-        ("expired at rest", "rejected", "selected window expired"),
-        ("in time", "adopted", None),
-        ("in time", "completed", None),
+        ("late", "rejected", "late beyond tolerance"),
     ]
-    # Only the two valid chunks moved the arms.
-    assert values(result) == [5, 6, 8, 9] and offsets(result) == [23, 28, 50, 60]
+    # Only the valid chunk moved the arms.
+    assert values(result) == [5, 6] and offsets(result) == [23, 28]
 
 
 # --- reporting back -----------------------------------------------------------

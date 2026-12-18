@@ -30,8 +30,7 @@ sends one position command per arm at each plan point.
   rows are resampled (PCHIP) onto a fixed command grid; with `control_hz: null`
   they are commanded as they are, at their own times.
 - **The next chunk.** A newer chunk takes over from the running plan when its
-  first row is due. A chunk that comes after the plan has finished goes on from
-  where that plan ended. `blend` fades the old plan out over the head of the new one;
+  first row is due. `blend` fades the old plan out over the head of the new one;
   `switch` replaces it, and with `control_hz` continues from the old plan's
   position and direction. The command period does not change at a handoff.
 - **Filtering.** Each command passes an optional low-pass filter just before it
