@@ -52,12 +52,11 @@ touch the motors: enabling and disabling them is the driver's business.
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `row_timestamps_ns` | list of int, length `T` | yes | One time per row, strictly increasing, not negative. |
-| `takeover_deadline_ns` | int | no | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
+| `takeover_deadline_ns` | int | no | Only with absolute times. The latest point on the chunk's own row times from which it may be taken up; a chunk taken up later is rejected ([section 3.1](#31-when-a-pending-chunk-is-taken)). It never delays the takeover. |
 | `chunk_id` | string | no | Repeated on commands and receipts. |
 | `based_on_chunk_id` | string | no | The chunk is only valid while this plan is the active one (`""`: no plan at all). |
 | `episode_attempt_id` | string | no | The episode the chunk belongs to, see [section 5](#5-episodes). |
 | `reset` | bool | no | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
-| `inference_mode` | string | no | `"stop-and-go"` asks for a `completed` receipt. |
 
 Other metadata is ignored and not forwarded.
 
@@ -65,6 +64,9 @@ Other metadata is ignored and not forwarded.
 
 - **Absolute** (first entry > 0): the wall-clock time of each row. The chunk
   takes over when its first row is due, or on arrival if that time has passed.
+  While a plan is running the rows are played at exactly these times. If no
+  plan is running the chunk is moved later as a whole
+  ([section 3.2](#32-where-the-plan-starts)).
 - **Untimed** (first entry = 0): offsets from zero. The chunk takes over on
   arrival and row `i` is placed at `start + row_timestamps_ns[i]`.
 
@@ -99,6 +101,7 @@ One struct per message. Keys that do not apply are absent, never null.
 | `status` | string | always | `adopted`, `rejected` or `completed`. |
 | `timestamp_ns` | int64 | always | `adopted`: time of the plan's first command. `rejected`: when it was rejected. `completed`: when the last command was out. |
 | `received_timestamp_ns` | int64 | always | When the executor received the chunk. |
+| `control_period_ns` | int64 | `control_hz` set | The period of the control grid, `int(1e9 / control_hz)`. Plan points are multiples of it. |
 | `rejection_reason` | string | `rejected` | See [section 4](#4-rejections). |
 | `plan_timestamps_ns` | list<int64> | `adopted` | Command time of every plan point. |
 | `plan_positions` | list<list<float64>> | `adopted` | Target of every plan point, after blending, **before filtering**. |
@@ -111,8 +114,8 @@ the executor's current episode; absent if there is none either.
   no command. The plan is what will be commanded if nothing replaces it.
 - `rejected` changes nothing: the active plan goes on as its own `adopted`
   receipt described it.
-- `completed` is sent only for `inference_mode: "stop-and-go"`, once, after the
-  plan's last command has gone to every arm. It says the commands are out, not
+- `completed` is sent for every plan that is played to its end, once, after
+  its last command has gone to every arm. It says the commands are out, not
   that the arm has settled. A plan cut short by Stop or by a newer chunk is
   never reported as completed.
 
@@ -161,8 +164,7 @@ When the wall clock has reached the time of the plan point under the cursor:
 2. Send one message per configured arm.
 3. Advance the cursor.
 4. If this was the plan's first point, send the `adopted` receipt.
-5. If this was the plan's last point and the chunk is stop-and-go, send the
-   `completed` receipt.
+5. If this was the plan's last point, send the `completed` receipt.
 
 One command is sent per pass. If the loop is late, the missed points are not
 skipped: they go out one after another without sleeping until the plan has
@@ -183,11 +185,27 @@ Checked on every pass, in this order:
    takes (`build`, about 0.3 ms; it rises at once and falls slowly). If the old
    plan's next command is due within `min(build, half a period)`, the chunk
    waits for that command to go out first.
-3. **Too late.** Past `takeover_deadline_ns` -> rejected, `late beyond tolerance`.
-4. **Expired.** Absolute times and the last row is already in the past ->
+3. **Too late.** The takeover point is past `takeover_deadline_ns` -> rejected,
+   `late beyond tolerance`.
+4. **Expired.** Absolute times and the takeover point is past the last row ->
    rejected, `selected window expired`.
 
 Otherwise the chunk is adopted.
+
+The **takeover point** is where, on the chunk's own row times, the chunk is
+taken up:
+
+| | Takeover point |
+| --- | --- |
+| A plan is running | Now. |
+| The old plan has finished | The time of that plan's last point, or the chunk's first row if that is later. |
+| No plan since Start | The chunk's first row. |
+
+While a plan runs the arm follows the clock, so a chunk that comes late has
+lost the rows before now. Once the plan has finished the arm waits on its last
+point, and the time spent waiting costs the chunk nothing: it is taken up where
+the old plan stopped, however long ago that was. The deadline therefore limits
+how far into the chunk the takeover may fall, in both cases.
 
 ### 3.2 Where the plan starts
 
@@ -206,8 +224,18 @@ that
 
 Normally that is the next grid point, less than one period away.
 
-An untimed chunk puts its first row on the start point. An absolute chunk keeps
-its row times; whatever lies before the start point is skipped.
+An untimed chunk puts its first row on the start point.
+
+An absolute chunk that meets a running plan keeps its row times; whatever lies
+before the start point is skipped.
+
+An absolute chunk that meets no running plan is moved later as a whole, so that
+its takeover point ([section 3.1](#31-when-a-pending-chunk-is-taken)) lands on
+the start point. The rows before the takeover point are skipped, the rest keep
+their spacing. Example: the old plan's last point was at 0.40 s, and a chunk
+with rows from 0.20 s to 0.60 s arrives at 0.70 s. It is played from its 0.40 s
+row, 0.30 s later than written: that row at 0.70 s, its last row at 0.90 s. The
+`adopted` receipt reports the times actually used.
 
 ### 3.3 Building the plan
 
@@ -310,8 +338,8 @@ A rejected chunk never disturbs the active plan or the filter.
 | `invalid chunk: <detail>` | on arrival | No rows; rows of unequal or zero width; not a float list; `row_timestamps_ns` missing, not a flat list, wrong length, not integers, negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk. |
 | `episode changed` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
 | `execution plan changed` | on arrival | `based_on_chunk_id` is not the active plan's `chunk_id`. Not checked for a reset chunk. |
-| `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
-| `selected window expired` | when taken | Absolute times, and now is past the last row. |
+| `late beyond tolerance` | when taken | The takeover point is past `takeover_deadline_ns`. |
+| `selected window expired` | when taken | Absolute times, and the takeover point is past the last row. |
 
 Three cases produce **no receipt at all**:
 
@@ -344,15 +372,17 @@ This relies on one ordered source of chunks.
 
 ## 6. Edge cases
 
-- **Deadline and actual start.** `takeover_deadline_ns` is compared with the
-  moment the chunk is taken. With `control_hz` the first command follows on the
-  next grid point, up to one period plus the build time later. The local policy
-  server allows for this by computing its expected takeover on the same grid,
-  which it reads from the `adopted` plan.
+- **Deadline and actual start.** While a plan runs, `takeover_deadline_ns` is
+  compared with the moment the chunk is taken. With `control_hz` the first
+  command follows on the next grid point, up to one period plus the build time
+  later. The local policy server allows for this by computing its expected
+  takeover on the same grid, whose period it reads from `control_period_ns`.
 - **A chunk arriving exactly on a grid point** that the old plan has already
   commanded starts one period later.
-- **A chunk taken exactly at its last row's time** is not expired; its plan is
-  that single last pose.
+- **A chunk taken up exactly at its last row's time** is not expired; its plan
+  is that single last pose.
+- **An absolute chunk with no plan since Start** is played whole from its first
+  row, however late it comes.
 - **One-row chunk.** The plan is one point, sent once; nothing is repeated at
   `control_hz`. See [section 7](#7-single-action-streams) for a policy that
   sends one action at a time.
@@ -362,7 +392,9 @@ This relies on one ordered source of chunks.
 - **Old plan already finished.** For every chunk, reset or not: no blend and no
   continuation. The filter restarts at rest on the last command sent, so a gap
   between that pose and the new chunk is smoothed only by the filter. This is
-  the normal case for stop-and-go.
+  the normal case for stop-and-go. An absolute chunk computed from that plan is
+  taken up at the plan's end, so its first played row lies next to the pose the
+  arm rests on.
 - **One-row reset chunk while a plan is running.** With blending enabled its
   single point has old weight 1, so the command repeats the held pose and the
   chunk's own target is lost. Use `blend_duration_ms: 0` for single-action
@@ -401,8 +433,9 @@ Each action is then commanded as it is, the moment it arrives. The reasons:
   detect this.
 - **Grid.** With `control_hz` every action waits for the next grid point, up to
   one period, so the command interval jitters by one period.
-- **Time.** A one-row chunk with an absolute time that has already passed is
-  rejected as `selected window expired`. `[0]` means "now".
+- **Time.** A one-row chunk with an absolute time is rejected as
+  `selected window expired` when that time lies before the previous action's
+  command. `[0]` means "now".
 - **No handoff.** A one-row plan is finished as soon as it is sent, so neither
   `blend` nor `switch` joins it to the next action. `blend_duration_ms: 0` keeps
   the first action from being replaced by the held pose when it interrupts a

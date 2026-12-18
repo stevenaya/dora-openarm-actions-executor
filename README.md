@@ -30,14 +30,15 @@ sends one position command per arm at each plan point.
   rows are resampled (PCHIP) onto a fixed command grid; with `control_hz: null`
   they are commanded as they are, at their own times.
 - **The next chunk.** A newer chunk takes over from the running plan when its
-  first row is due. `blend` fades the old plan out over the head of the new one;
+  first row is due. A chunk that comes after the plan has finished goes on from
+  where that plan ended. `blend` fades the old plan out over the head of the new one;
   `switch` replaces it, and with `control_hz` continues from the old plan's
   position and direction. The command period does not change at a handoff.
 - **Filtering.** Each command passes an optional low-pass filter just before it
   is sent. The plan reported back stays unfiltered.
 - **Receipts.** Every chunk is answered on `receipt`: `adopted` with the plan
-  that will be played, `rejected` with a reason, and `completed` for stop-and-go
-  chunks once the last command is out.
+  that will be played, `rejected` with a reason, and `completed` once the last
+  command of a plan is out.
 
 A policy that sends one action at a time should use
 `{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}` and
