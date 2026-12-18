@@ -103,7 +103,7 @@ class Chunk:
     times_ns: np.ndarray
     timed: bool
     metadata: dict
-    deadline_ns: int | None = None  # adopted later than this: rejected
+    deadline_ns: int | None = None  # taken over later than this: rejected
     owner: object = None
 
     @property
@@ -216,11 +216,29 @@ class TrajectoryScheduler:
         if lead_ns and due is not None and now_ns + lead_ns > due:
             return None, None
         self.pending = None
-        if chunk.deadline_ns is not None and now_ns > chunk.deadline_ns:
+        # Where on the chunk's own times it would be taken over.
+        at_ns = self.resume_ns(chunk)
+        if at_ns is None:
+            at_ns = now_ns
+        if chunk.deadline_ns is not None and at_ns > chunk.deadline_ns:
             return chunk, "late beyond tolerance"
-        if chunk.timed and now_ns > chunk.times_ns[-1]:
+        if chunk.timed and at_ns > chunk.times_ns[-1]:
             return chunk, "selected window expired"
         return chunk, None
+
+    def resume_ns(self, chunk):
+        """Where a timed chunk is taken up when no plan is running, else None.
+
+        The arm has waited since the old plan's last command, so the chunk goes
+        on from that time on its own rows, or from its first row if that is later
+        or there has been no plan.
+        """
+        if not chunk.timed or self.running:
+            return None
+        first = int(chunk.times_ns[0])
+        return (
+            first if self.active is None else max(first, int(self.active.times_ns[-1]))
+        )
 
     def adopt(self, chunk, now_ns, mode, duration_ns, step_ns=None, lead_ns=0):
         """Place the chunk on the wall clock, then apply only the selected handoff.
@@ -230,7 +248,9 @@ class TrajectoryScheduler:
         `step_ns` it starts on the new rows as they are. A reset chunk was not
         computed from the old plan: in either mode the rest of that plan is
         dropped and the new one is blended in from its last commanded point.
-        An old plan that has finished is not joined at all.
+        An old plan that has finished is not joined at all. A timed chunk that
+        follows it is moved later as a whole, so that the row at `resume_ns`
+        is the one played first: the time the arm spent waiting is not skipped.
 
         With `step_ns` the trajectory is resampled on the control grid, whose
         points are the multiples of `step_ns` whatever the arrival time: the
@@ -242,7 +262,13 @@ class TrajectoryScheduler:
         start_ns = (
             now_ns if step_ns is None else self._grid_start(now_ns + lead_ns, step_ns)
         )
-        knots = chunk.times_ns if chunk.timed else start_ns + chunk.times_ns
+        resume_ns = self.resume_ns(chunk)
+        if not chunk.timed:
+            knots = start_ns + chunk.times_ns
+        elif resume_ns is None:
+            knots = chunk.times_ns
+        else:
+            knots = chunk.times_ns + (start_ns - resume_ns)
         old = self.active
         # Only a plan that is still running is joined. A finished one has left the
         # arm at rest on its last command, and the new chunk starts as it is.

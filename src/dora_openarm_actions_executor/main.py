@@ -149,6 +149,8 @@ class _Executor:
         }
         if "executor_received_timestamp_ns" in metadata:
             value["received_timestamp_ns"] = metadata["executor_received_timestamp_ns"]
+        if self.grid_ns is not None:
+            value["control_period_ns"] = self.grid_ns
         # The receipt belongs to its chunk's episode, whatever runs by now.
         attempt_id = metadata.get("episode_attempt_id", self.scheduler.attempt_id)
         self.node.send_output(
@@ -225,10 +227,7 @@ class _Executor:
                 plan=active,
                 blend_policy_points=scheduler.blend_policy_points,
             )
-        if (
-            scheduler.cursor == len(active.positions)
-            and active.metadata.get("inference_mode") == "stop-and-go"
-        ):
+        if not scheduler.running:
             # Both arms' final commands have been sent. Hold those targets until
             # the next chunk; this is not a physical joint-settling acknowledgement.
             self.receipt(active.metadata, "completed", time.time_ns())
