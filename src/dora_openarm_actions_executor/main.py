@@ -96,12 +96,22 @@ def _qpos_output(position):
     )
 
 
+# The receipt's text fields; every other scalar is an int64 time or period.
+_RECEIPT_TEXT = {"chunk_id", "status", "rejection_reason"}
+
+
+def _receipt_scalar(name, item):
+    # The type is given: left to guess it, pyarrow looks for pandas on every call.
+    kind = pa.string() if name in _RECEIPT_TEXT else pa.int64()
+    return pa.array([item], type=kind)
+
+
 def _receipt_array(value, plan, extra):
     """Build one receipt; a plan goes in from its arrays, without Python lists.
 
     The plan has the rows of an `actions` input: `{timestamp_ns, action}`.
     """
-    fields = {name: pa.array([item]) for name, item in value.items()}
+    fields = {name: _receipt_scalar(name, item) for name, item in value.items()}
     if plan is not None:
         rows, width = plan.positions.shape
         actions = pa.ListArray.from_arrays(
@@ -117,7 +127,7 @@ def _receipt_array(value, plan, extra):
                 names=["timestamp_ns", "action"],
             ),
         )
-    fields.update((name, pa.array([item])) for name, item in extra.items())
+    fields.update((name, _receipt_scalar(name, item)) for name, item in extra.items())
     return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
 
 
