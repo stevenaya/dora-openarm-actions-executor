@@ -18,7 +18,7 @@ Code map:
 | Direction | Name | Content |
 | --- | --- | --- |
 | input | `actions` | An action chunk from the policy node. |
-| input | `command` | Start / Stop from the UI. |
+| input | `command` | Start or Stop. |
 | output | `move_position_right`, `move_position_left` | One position command for one arm. Only the arms in `arms` are sent. |
 | output | `receipt` | What became of a chunk. |
 
@@ -51,18 +51,27 @@ touch the motors: enabling and disabling them is the driver's business.
 | `timestamp_ns` | int64 | The row's time: strictly increasing from row to row, not negative. |
 | `action` | list<float32> | The targets, the same number in every row: 8 values per arm (7 joints, then the gripper), right arm first, then left. |
 
+The times come in two forms, told apart by the first row's `timestamp_ns`:
+
+- **Absolute** (first row's time > 0): the wall-clock time of each row. The chunk
+  takes over when its first row is due, or on arrival if that time has passed.
+- **Untimed** (first row's time = 0): offsets from zero. The chunk takes over on
+  arrival and row `i` is placed at `start + timestamp_ns[i]`.
+
+Rows need not be equally spaced.
+
 The value holds everything that is played. The metadata only says how the chunk
 as a whole is to be treated.
 
-**Metadata.**
+**Metadata.** Every key is optional.
 
-| Key | Type | Required | Meaning |
-| --- | --- | --- | --- |
-| `takeover_deadline_ns` | int | no | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
-| `chunk_id` | string | no | The chunk's name, repeated on commands and receipts. See [chunks without an id](#chunks-without-an-id). |
-| `prior_chunk_id` | string | no | The `chunk_id` of the plan this chunk's prior was taken from. The chunk is only valid while that plan is the active one. `""` means: computed while there was no plan at all. Absent: not checked. |
-| `episode_attempt_id` | string | no | The episode the chunk belongs to, see [section 5](#5-episodes). |
-| `reset` | bool | no | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `takeover_deadline_ns` | int | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
+| `chunk_id` | string | The chunk's name, repeated on commands and receipts. See [chunks without an id](#chunks-without-an-id). |
+| `prior_chunk_id` | string | The `chunk_id` of the plan this chunk's prior was taken from. The chunk is only valid while that plan is the active one. `""` means: computed while there was no plan at all. Absent: not checked. |
+| `episode_attempt_id` | string | The episode the chunk belongs to, see [section 5](#5-episodes). |
+| `reset` | bool | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
 
 A key that is present must have exactly the type above (a bool is not an
 integer); otherwise the chunk is rejected as invalid. Other metadata is ignored
@@ -80,15 +89,6 @@ chunk:
 | Every command carries `chunk_id`. | The commands carry none, so a recording cannot say which chunk a command came from. |
 | A blended command names the chunk it replaces in `blended_chunk_id`. | Not sent when the replaced plan has no id. |
 | A later chunk can name this plan in `prior_chunk_id`. | Nothing can: while a plan without an id is active, every chunk that carries `prior_chunk_id` (and is not a reset chunk) is rejected. |
-
-The times come in two forms, told apart by the first row's `timestamp_ns`:
-
-- **Absolute** (first row's time > 0): the wall-clock time of each row. The chunk
-  takes over when its first row is due, or on arrival if that time has passed.
-- **Untimed** (first row's time = 0): offsets from zero. The chunk takes over on
-  arrival and row `i` is placed at `start + timestamp_ns[i]`.
-
-Rows need not be equally spaced.
 
 ### 1.3 `move_position_<arm>` outputs
 
@@ -141,10 +141,11 @@ The plan is unfiltered on purpose: a policy that feeds it back as its prior
 
 Two tasks run in one process.
 
-**Reader.** Waits for Dora events. An `actions` event is put in the action slot together with
-the time it was received (reported as `received_timestamp_ns` in its receipts); a `command` event
-goes in the command slot. Each slot holds one event: a newer one replaces an
-unread older one. Any event that is not an input ends the node.
+**Reader.** Waits for Dora events. An `actions` event is put in the action slot
+together with the time it was received (reported as `received_timestamp_ns` in
+its receipts); a `command` event goes in the command slot. Each slot holds one
+event: a newer one replaces an unread older one. Any event that is not an input
+ends the node.
 
 **Executor.** Repeats these steps:
 
@@ -330,9 +331,15 @@ A rejected chunk never disturbs the active plan or the filter.
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
 | `selected window expired` | when taken | Absolute times, and now is past the last row. |
 
-The checks on arrival run in the order of the table: a metadata key of the wrong
-type is reported as an invalid chunk even where the episode check would have
-dropped the chunk silently.
+The checks on arrival run in this order, and the first that fails decides:
+
+1. the types of the metadata keys (`invalid chunk`);
+2. the episode (`episode changed`);
+3. the value (`invalid chunk`);
+4. `prior_chunk_id` (`execution plan changed`).
+
+So a metadata key of the wrong type is always reported, while a chunk of another
+episode is dropped silently even if its value is invalid as well.
 
 Three cases produce **no receipt at all**:
 
@@ -367,9 +374,9 @@ This relies on one ordered source of chunks.
 
 - **Deadline and actual start.** `takeover_deadline_ns` is compared with the
   moment the chunk is taken. With `control_hz` the first command follows on the
-  next grid point, up to one period plus the build time later. The local policy
-  server allows for this by computing its expected takeover on the same grid,
-  whose period it reads from `control_period_ns`.
+  next grid point, up to one period plus the build time later. A sender that
+  predicts its takeover can do so on the same grid: every receipt carries its
+  period in `control_period_ns`.
 - **A chunk arriving exactly on a grid point** that the old plan has already
   commanded starts one period later.
 - **A chunk taken exactly at its last row's time** is not expired; its plan is
