@@ -35,9 +35,10 @@ sends one position command per arm at each plan point.
   position and direction. The command period does not change at a handoff.
 - **Filtering.** Each command passes an optional low-pass filter just before it
   is sent. The plan reported back stays unfiltered.
-- **Receipts.** Every chunk is answered on `receipt`: `adopted` with the plan
-  that will be played, `rejected` with a reason, and `completed` once the last
-  command of a plan is out.
+- **Receipts.** What becomes of a chunk is reported on `receipt`: `adopted`
+  with the plan that will be played, `rejected` with a reason, and `completed`
+  once the last command of a plan is out. A few cases are dropped without a
+  receipt; they are listed in the reference.
 
 A policy that sends one action at a time should use
 `{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}` and
