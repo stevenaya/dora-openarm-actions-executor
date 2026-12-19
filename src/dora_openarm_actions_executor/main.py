@@ -106,7 +106,7 @@ def _receipt_scalar(name, item):
     return pa.array([item], type=kind)
 
 
-def _receipt_array(value, plan, extra):
+def _receipt_array(value, plan):
     """Build one receipt; a plan goes in from its arrays, without Python lists.
 
     The plan has the rows of an `actions` input: `{timestamp_ns, action}`.
@@ -127,7 +127,6 @@ def _receipt_array(value, plan, extra):
                 names=["timestamp_ns", "action"],
             ),
         )
-    fields.update((name, _receipt_scalar(name, item)) for name, item in extra.items())
     return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
 
 
@@ -155,18 +154,12 @@ class _Executor:
         # How long building a plan takes on this machine, measured as it runs.
         self.build_ns = 0
 
-    def receipt(self, source, status, timestamp_ns, plan=None, **extra):
-        """Publish one message for a chunk, given as a Chunk or as its input event."""
-        if isinstance(source, Chunk):
-            metadata, received_ns = source.metadata, source.received_ns
-        else:
-            metadata, received_ns = source["metadata"], source.get("received_ns")
+    def receipt(self, metadata, received_ns, status, timestamp_ns, plan=None, **more):
+        """Publish one message for the chunk that came with `metadata` at `received_ns`."""
+        # A refused chunk may carry anything under these two keys.
+        chunk_id = metadata.get("chunk_id")
+        attempt_id = metadata.get("episode_attempt_id")
         # Keys that do not apply are left out, so Arrow never sees a None inside the struct.
-        # A refused chunk may carry anything under these keys.
-        chunk_id, attempt_id = (
-            metadata.get("chunk_id"),
-            metadata.get("episode_attempt_id"),
-        )
         value = {
             "chunk_id": chunk_id if isinstance(chunk_id, str) else "",
             "status": status,
@@ -176,21 +169,27 @@ class _Executor:
             value["received_timestamp_ns"] = received_ns
         if self.grid_ns is not None:
             value["control_period_ns"] = self.grid_ns
+        value.update(more)
         # The receipt belongs to its chunk's episode, whatever runs by now.
         if not isinstance(attempt_id, str):
             attempt_id = self.scheduler.attempt_id
         self.node.send_output(
             "receipt",
-            _receipt_array(value, plan, extra),
+            _receipt_array(value, plan),
             {} if attempt_id is None else {"episode_attempt_id": attempt_id},
         )
 
-    def reject(self, source, reason):
-        """Drop a chunk (a Chunk or its input event); every reason but a stale episode is reported."""
-        metadata = source.metadata if isinstance(source, Chunk) else source["metadata"]
+    def reject(self, metadata, received_ns, reason):
+        """Drop a chunk; every reason but a stale episode is reported."""
         print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
         if reason != "episode changed":
-            self.receipt(source, "rejected", time.time_ns(), rejection_reason=reason)
+            self.receipt(
+                metadata,
+                received_ns,
+                "rejected",
+                time.time_ns(),
+                rejection_reason=reason,
+            )
 
     def lifecycle(self, event, action_queue):
         """Apply a Start or Stop command: forget every plan and the filter state."""
@@ -202,22 +201,24 @@ class _Executor:
         self.lowpass = filters.build(self.settings)
 
     def submit(self, event):
-        """Queue a new chunk as the pending one, or reject it."""
-        try:
-            chunk = Chunk.from_event(event)
-        except ChunkError as error:
-            metadata = event["metadata"]
-            self.reject(
-                event,
-                "episode changed"
-                if metadata_fault(metadata) is None
-                and self.scheduler.episode_changed(metadata)
-                else f"invalid chunk: {error}",
-            )
-            return
-        reason = self.scheduler.submit(chunk)
+        """Queue a new chunk as the pending one, or reject it.
+
+        The metadata is checked first: a key of the wrong type must not pass for
+        another episode, which is dropped without a receipt.
+        """
+        metadata = event["metadata"]
+        fault = metadata_fault(metadata)
+        if fault:
+            reason = f"invalid chunk: {fault}"
+        elif self.scheduler.episode_changed(metadata):
+            reason = "episode changed"
+        else:
+            try:
+                reason = self.scheduler.submit(Chunk.from_event(event))
+            except ChunkError as error:
+                reason = f"invalid chunk: {error}"
         if reason:
-            self.reject(chunk, reason)
+            self.reject(metadata, event.get("received_ns"), reason)
 
     def send_due(self):
         """Send the active plan's next command if its time has come."""
@@ -249,11 +250,19 @@ class _Executor:
         if index == 0:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
-            self.receipt(active, "adopted", active.times_ns[0], plan=active)
+            self.receipt(
+                active.metadata,
+                active.received_ns,
+                "adopted",
+                active.times_ns[0],
+                plan=active,
+            )
         if not scheduler.running:
             # Both arms' final commands have been sent. Hold those targets until
             # the next chunk; this is not a physical joint-settling acknowledgement.
-            self.receipt(active, "completed", time.time_ns())
+            self.receipt(
+                active.metadata, active.received_ns, "completed", time.time_ns()
+            )
 
     def adopt_pending(self):
         """Turn the pending chunk into the active plan once it is due, or reject it."""
@@ -262,7 +271,7 @@ class _Executor:
         # Waiting for the next command only helps while it is less than half a period away.
         chunk, reason = scheduler.take(now_ns, min(self.build_ns, self.period_ns // 2))
         if reason:
-            self.reject(chunk, reason)
+            self.reject(chunk.metadata, chunk.received_ns, reason)
         if reason or chunk is None:
             return
         if (
