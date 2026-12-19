@@ -88,6 +88,30 @@ def test_with_a_control_rate_the_chunk_is_resampled_on_its_grid(monkeypatch):
     np.testing.assert_allclose(values(result), [2.8, 3.2, 3.6, 4], atol=1e-5)
 
 
+def test_each_listed_arm_gets_its_eight_values_in_the_order_right_left(monkeypatch):
+    def chunk():
+        row = pa.array([[float(i) for i in range(16)]], type=pa.list_(pa.float32()))
+        value = pa.StructArray.from_arrays(
+            [pa.array([0], type=pa.int64()), row], names=["timestamp_ns", "action"]
+        )
+        return (T0, "actions", {"value": value, "metadata": {}})
+
+    def sent(**settings):
+        result = run(monkeypatch, [START, chunk()], **settings)
+        return {
+            name: value["qpos"]
+            for name, value, _ in result.outputs
+            if name != "receipt"
+        }
+
+    assert sent() == {
+        "move_position_right": list(range(8)),
+        "move_position_left": list(range(8, 16)),
+    }
+    # The values are dealt out over the listed arms only: a lone arm gets the first eight.
+    assert sent(arms=["left"]) == {"move_position_left": list(range(8))}
+
+
 # --- handing over to the next chunk ------------------------------------------
 
 
@@ -110,17 +134,19 @@ def test_handoff_keeps_the_command_period_and_joins_the_old_plan(monkeypatch, mo
     assert offsets(result, "old") == [0, 4, 8]
     assert offsets(result, "new")[:3] == [12, 16, 20]
     new = values(result, "new")
-    first = result.named("move_position_right")[3][1]
+    labels = [metadata for _, metadata in result.named("move_position_right")[3:]]
+    assert all(metadata["chunk_id"] == "new" for metadata in labels)
+    blended = [metadata.get("blended_chunk_id") for metadata in labels]
     if mode == "blend":
         # The old plan, read at 12 and 16 ms (1.2 and 1.6), fades out over 8 ms.
         np.testing.assert_allclose(new[:3], [1.2, 0.5 * 1.6 + 0.5 * 10, 10], atol=1e-5)
-        # A command says where it comes from and nothing else.
-        assert first == {"chunk_id": "new", "blended_chunk_id": "old"}
+        # The commands inside the blend window name the plan mixed in; later ones do not.
+        assert blended[:3] == ["old"] * 3 and set(blended[3:]) == {None}
     else:
         # The curve starts on the old plan's point at 12 ms and goes on to the new rows.
         np.testing.assert_allclose([new[0], new[-1]], [1.2, 10], atol=1e-5)
         assert all(a <= b for a, b in zip(new, new[1:]))
-        assert "blended_chunk_id" not in first
+        assert set(blended) == {None}
 
 
 def test_chunk_waits_for_its_first_row_while_the_old_plan_continues(monkeypatch):
