@@ -183,7 +183,6 @@ class TrajectoryScheduler:
         self.active = self.pending = None
         self.attempt_id = None
         self.cursor = self.blend_steps = 0
-        self.blend_duration_ns = self.blend_policy_points = 0
         self.blended_chunk_id = None
 
     def clear(self, metadata):
@@ -191,7 +190,6 @@ class TrajectoryScheduler:
         self.active = self.pending = None
         self.attempt_id = metadata.get("episode_attempt_id")
         self.cursor = self.blend_steps = 0
-        self.blend_duration_ns = self.blend_policy_points = 0
         self.blended_chunk_id = None
 
     def episode_changed(self, metadata):
@@ -291,19 +289,6 @@ class TrajectoryScheduler:
             )
         self.blended_chunk_id = (
             old.metadata.get("chunk_id") if self.blend_steps else None
-        )
-        self.blend_duration_ns = (
-            int(sample_ns[self.blend_steps - 1] - start_ns) if self.blend_steps else 0
-        )
-        # The chunk's own policy time points inside the blend window, ends included.
-        self.blend_policy_points = (
-            int(
-                np.count_nonzero(
-                    (knots >= start_ns) & (knots <= start_ns + self.blend_duration_ns)
-                )
-            )
-            if self.blend_steps
-            else 0
         )
         self.active = replace(chunk, positions=current, times_ns=sample_ns, timed=True)
         attempt = chunk.metadata.get("episode_attempt_id")

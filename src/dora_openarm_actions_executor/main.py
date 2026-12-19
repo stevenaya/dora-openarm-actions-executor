@@ -97,19 +97,24 @@ def _qpos_output(position):
 
 
 def _receipt_array(value, plan, extra):
-    """Build one receipt; a plan goes in from its arrays, without Python lists."""
+    """Build one receipt; a plan goes in from its arrays, without Python lists.
+
+    The plan has the rows of an `actions` input: `{timestamp_ns, action}`.
+    """
     fields = {name: pa.array([item]) for name, item in value.items()}
     if plan is not None:
         rows, width = plan.positions.shape
-        whole = np.array([0, rows], dtype=np.int32)
-        fields["plan_timestamps_ns"] = pa.ListArray.from_arrays(
-            whole, pa.array(plan.times_ns)
+        actions = pa.ListArray.from_arrays(
+            np.arange(0, rows * width + 1, width, dtype=np.int32),
+            pa.array(
+                np.ascontiguousarray(plan.positions, dtype=np.float32).reshape(-1)
+            ),
         )
-        fields["plan_positions"] = pa.ListArray.from_arrays(
-            whole,
-            pa.ListArray.from_arrays(
-                np.arange(0, rows * width + 1, width, dtype=np.int32),
-                pa.array(plan.positions.reshape(-1).astype(np.float64)),
+        fields["plan"] = pa.ListArray.from_arrays(
+            np.array([0, rows], dtype=np.int32),
+            pa.StructArray.from_arrays(
+                [pa.array(plan.times_ns.astype(np.int64, copy=False)), actions],
+                names=["timestamp_ns", "action"],
             ),
         )
     fields.update((name, pa.array([item])) for name, item in extra.items())
@@ -234,13 +239,7 @@ class _Executor:
         if index == 0:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
-            self.receipt(
-                active,
-                "adopted",
-                active.times_ns[0],
-                plan=active,
-                blend_policy_points=scheduler.blend_policy_points,
-            )
+            self.receipt(active, "adopted", active.times_ns[0], plan=active)
         if not scheduler.running:
             # Both arms' final commands have been sent. Hold those targets until
             # the next chunk; this is not a physical joint-settling acknowledgement.
