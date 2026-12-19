@@ -2,7 +2,14 @@
 
 # ruff: noqa: D103
 
-from dora_openarm_actions_executor.trajectory import Chunk, TrajectoryScheduler
+import pyarrow as pa
+import pytest
+
+from dora_openarm_actions_executor.trajectory import (
+    Chunk,
+    ChunkError,
+    TrajectoryScheduler,
+)
 from harness import T0, actions
 
 
@@ -33,3 +40,15 @@ def test_chunk_waits_for_a_command_its_plan_would_delay():
     scheduler.submit(new)
     assert scheduler.take(T0 + 40, 20) == (None, None) and scheduler.pending is new
     assert scheduler.take(T0 + 40, 5) == (new, None)
+
+
+def test_a_value_that_is_not_timed_action_rows_is_refused():
+    rows = pa.array([[0.0] * 16, [1.0] * 16], type=pa.list_(pa.float32()))
+    with pytest.raises(ChunkError, match="not rows of {timestamp_ns, action}"):
+        Chunk.from_event({"value": rows, "metadata": {}})
+    # A row without a time has no place in the plan.
+    untimed = pa.StructArray.from_arrays(
+        [pa.array([0, None], type=pa.int64()), rows], names=["timestamp_ns", "action"]
+    )
+    with pytest.raises(ChunkError, match="timestamp_ns must be integers"):
+        Chunk.from_event({"value": untimed, "metadata": {}})

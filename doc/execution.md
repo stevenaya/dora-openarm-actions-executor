@@ -44,14 +44,20 @@ touch the motors: enabling and disabling them is the driver's business.
 
 ### 1.2 `actions` input
 
-**Value.** An Arrow `list<float32>` array with `T` rows of equal width. A row is
-8 values per arm (7 joints, then the gripper), right arm first, then left.
+**Value.** An Arrow struct array with `T` rows, one action each:
+
+| Field | Arrow type | Meaning |
+| --- | --- | --- |
+| `timestamp_ns` | int64 | The row's time: strictly increasing from row to row, not negative. |
+| `action` | list<float32> | The targets, the same number in every row: 8 values per arm (7 joints, then the gripper), right arm first, then left. |
+
+The value holds everything that is played. The metadata only says how the chunk
+as a whole is to be treated.
 
 **Metadata.**
 
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `row_timestamps_ns` | list of int, length `T` | yes | One time per row, strictly increasing, not negative. |
 | `takeover_deadline_ns` | int | no | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
 | `chunk_id` | string | no | Repeated on commands and receipts. |
 | `based_on_chunk_id` | string | no | The chunk is only valid while this plan is the active one (`""`: no plan at all). |
@@ -60,12 +66,12 @@ touch the motors: enabling and disabling them is the driver's business.
 
 Other metadata is ignored and not forwarded.
 
-`row_timestamps_ns` comes in two forms, told apart by its first entry:
+The times come in two forms, told apart by the first row's `timestamp_ns`:
 
-- **Absolute** (first entry > 0): the wall-clock time of each row. The chunk
+- **Absolute** (first row's time > 0): the wall-clock time of each row. The chunk
   takes over when its first row is due, or on arrival if that time has passed.
-- **Untimed** (first entry = 0): offsets from zero. The chunk takes over on
-  arrival and row `i` is placed at `start + row_timestamps_ns[i]`.
+- **Untimed** (first row's time = 0): offsets from zero. The chunk takes over on
+  arrival and row `i` is placed at `start + timestamp_ns[i]`.
 
 Rows need not be equally spaced.
 
@@ -306,7 +312,7 @@ A rejected chunk never disturbs the active plan or the filter.
 
 | Reason | Checked | Condition |
 | --- | --- | --- |
-| `invalid chunk: <detail>` | on arrival | No rows; rows of unequal or zero width; not a float list; `row_timestamps_ns` missing, not a flat list, wrong length, not integers, negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk. |
+| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; actions of unequal or zero width; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk. |
 | `episode changed` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
 | `execution plan changed` | on arrival | `based_on_chunk_id` is not the active plan's `chunk_id`. Not checked for a reset chunk. |
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
@@ -388,7 +394,7 @@ EXECUTOR: '{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}'
 ```
 
 ```text
-row_timestamps_ns: [0]
+value: [{timestamp_ns: 0, action: [...]}]
 ```
 
 Each action is then commanded as it is, the moment it arrives. The reasons:
@@ -401,7 +407,7 @@ Each action is then commanded as it is, the moment it arrives. The reasons:
 - **Grid.** With `control_hz` every action waits for the next grid point, up to
   one period, so the command interval jitters by one period.
 - **Time.** A one-row chunk with an absolute time that has already passed is
-  rejected as `selected window expired`. `[0]` means "now".
+  rejected as `selected window expired`. A time of 0 means "now".
 - **No handoff.** A one-row plan is finished as soon as it is sent, so neither
   `blend` nor `switch` joins it to the next action. `blend_duration_ms: 0` keeps
   the first action from being replaced by the held pose when it interrupts a

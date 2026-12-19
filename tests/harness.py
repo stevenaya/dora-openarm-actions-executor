@@ -17,17 +17,20 @@ T0 = (
 )
 
 
-def actions(values, row_timestamps_ns, width=16, **metadata):
+def actions(values, timestamps_ns, width=16, **metadata):
     """Build one `actions` input whose row i holds `values[i]` in every joint."""
     return {
-        "value": pa.array(
-            [[float(value)] * width for value in values], type=pa.list_(pa.float32())
+        "value": pa.StructArray.from_arrays(
+            [
+                pa.array([int(t) for t in timestamps_ns], type=pa.int64()),
+                pa.array(
+                    [[float(value)] * width for value in values],
+                    type=pa.list_(pa.float32()),
+                ),
+            ],
+            names=["timestamp_ns", "action"],
         ),
-        "metadata": {
-            "chunk_id": "new",
-            "row_timestamps_ns": [int(t) for t in row_timestamps_ns],
-            **metadata,
-        },
+        "metadata": {"chunk_id": "new", **metadata},
     }
 
 
