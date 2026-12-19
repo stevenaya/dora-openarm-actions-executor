@@ -330,6 +330,10 @@ A rejected chunk never disturbs the active plan or the filter.
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
 | `selected window expired` | when taken | Absolute times, and now is past the last row. |
 
+The checks on arrival run in the order of the table: a metadata key of the wrong
+type is reported as an invalid chunk even where the episode check would have
+dropped the chunk silently.
+
 Three cases produce **no receipt at all**:
 
 - `episode changed`;

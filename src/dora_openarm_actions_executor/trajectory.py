@@ -123,8 +123,8 @@ class Chunk:
     timed: bool
     metadata: dict
     deadline_ns: int | None = None  # adopted later than this: rejected
-    owner: object = None
     received_ns: int | None = None  # when the reader took the chunk from Dora
+    owner: object = None  # the input event, kept while its buffers are read
 
     @property
     def takeover_ns(self):
@@ -133,11 +133,11 @@ class Chunk:
 
     @classmethod
     def from_event(cls, event):
-        """Parse and validate one `actions` input; raise ChunkError on a violation."""
+        """Parse and validate the value of one `actions` input; raise ChunkError on a violation.
+
+        The metadata is taken as it is: `metadata_fault` has to have passed it.
+        """
         value, metadata = event["value"], event["metadata"]
-        fault = metadata_fault(metadata)
-        if fault:
-            raise ChunkError(fault)
         rows = len(value)
         if rows == 0:
             raise ChunkError("no action rows")
@@ -165,13 +165,13 @@ class Chunk:
         if deadline is not None and not timed:
             raise ChunkError("takeover_deadline_ns requires absolute times")
         return cls(
-            positions.reshape(rows, width),
-            times,
-            timed,
-            metadata,
-            deadline,
-            event,
-            event.get("received_ns"),
+            positions=positions.reshape(rows, width),
+            times_ns=times,
+            timed=timed,
+            metadata=metadata,
+            deadline_ns=deadline,
+            received_ns=event.get("received_ns"),
+            owner=event,
         )
 
 
