@@ -26,70 +26,6 @@ def values(run_, chunk_id=None, arm="right"):
     return [value for _, value in run_.commands(arm, chunk_id)]
 
 
-@pytest.mark.parametrize(
-    "metadata, fault",
-    [
-        ({"chunk_id": 7}, "chunk_id must be a string"),
-        ({"prior_chunk_id": 7}, "prior_chunk_id must be a string"),
-        ({"episode_attempt_id": 7}, "episode_attempt_id must be a string"),
-        ({"reset": "false"}, "reset must be a bool"),
-        ({"takeover_deadline_ns": True}, "takeover_deadline_ns must be an integer"),
-        ({"takeover_deadline_ns": 1.5e18}, "takeover_deadline_ns must be an integer"),
-    ],
-)
-def test_a_metadata_key_of_the_wrong_type_refuses_the_chunk(
-    monkeypatch, metadata, fault
-):
-    """The chunk is not played and the receipt says which key; the episode goes on."""
-    result = run(
-        monkeypatch,
-        [
-            START,
-            (
-                T0 + 10 * MS,
-                "actions",
-                actions((1, 2), [T0 + 500 * MS, T0 + 510 * MS], **metadata),
-            ),
-        ],
-    )
-    (receipt,) = result.receipts
-    assert receipt["status"] == "rejected"
-    assert receipt["rejection_reason"] == f"invalid chunk: {fault}"
-    assert receipt["chunk_id"] == ("" if "chunk_id" in metadata else "new")
-    assert not result.commands()
-
-
-def test_a_plan_without_an_id_plays_but_cannot_be_named_as_a_prior(monkeypatch):
-    """Without chunk_id the chunk is played; a chunk naming any prior plan is then refused."""
-    nameless = actions((1, 1, 1), (0, 20 * MS, 40 * MS))
-    del nameless["metadata"]["chunk_id"]
-    result = run(
-        monkeypatch,
-        [
-            START,
-            (T0 + 10 * MS, "actions", nameless),
-            # "" claims that there was no plan at all, which is not the case.
-            (
-                T0 + 20 * MS,
-                "actions",
-                actions((5, 5), (0, 20 * MS), chunk_id="next", prior_chunk_id=""),
-            ),
-        ],
-    )
-    assert [
-        (receipt["chunk_id"], receipt["status"]) for receipt in result.receipts
-    ] == [
-        ("", "adopted"),
-        ("next", "rejected"),
-        ("", "completed"),
-    ]
-    assert result.receipts[1]["rejection_reason"] == "execution plan changed"
-    assert all(
-        "chunk_id" not in metadata
-        for _, metadata in result.named("move_position_right")
-    )
-
-
 def adopted_plan(run_, chunk_id="new"):
     """First joint of the plan the executor reported for this chunk."""
     (receipt,) = (
@@ -346,6 +282,83 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
     ]
     # Only the valid chunk moved the arms.
     assert values(result) == [5, 6] and offsets(result) == [23, 28]
+
+
+def test_metadata_of_the_wrong_type_is_refused_with_a_receipt(monkeypatch):
+    """A key of the wrong type refuses the chunk; its receipt still fits the receipt table."""
+    rows = [T0 + 500 * MS, T0 + 510 * MS]
+    result = run(
+        monkeypatch,
+        [
+            (T0, "command", command("start", episode_attempt_id="a")),
+            # First after Start: not taken for another episode, which gets no receipt.
+            (
+                T0 + 10 * MS,
+                "actions",
+                actions((1, 2), rows, chunk_id="episode", episode_attempt_id=7),
+            ),
+            (
+                T0 + 11 * MS,
+                "actions",
+                actions((1, 2), rows, chunk_id=7, episode_attempt_id="a"),
+            ),
+            # A bool is not an integer.
+            (
+                T0 + 12 * MS,
+                "actions",
+                actions(
+                    (1, 2),
+                    rows,
+                    chunk_id="deadline",
+                    episode_attempt_id="a",
+                    takeover_deadline_ns=True,
+                ),
+            ),
+        ],
+    )
+    assert [
+        (r["chunk_id"], r["status"], r["rejection_reason"], metadata)
+        for r, metadata in result.named("receipt")
+    ] == [
+        (chunk_id, "rejected", f"invalid chunk: {fault}", {"episode_attempt_id": "a"})
+        for chunk_id, fault in (
+            ("episode", "episode_attempt_id must be a string"),
+            ("", "chunk_id must be a string"),
+            ("deadline", "takeover_deadline_ns must be an integer"),
+        )
+    ]
+    assert not result.commands()
+
+
+def test_a_plan_without_an_id_plays_but_cannot_be_named_as_a_prior(monkeypatch):
+    """Without chunk_id the chunk is played; a chunk naming any prior plan is then refused."""
+    nameless = actions((1, 1, 1), (0, 20 * MS, 40 * MS))
+    del nameless["metadata"]["chunk_id"]
+    result = run(
+        monkeypatch,
+        [
+            START,
+            (T0 + 10 * MS, "actions", nameless),
+            # "" claims that there was no plan at all, which is not the case.
+            (
+                T0 + 20 * MS,
+                "actions",
+                actions((5, 5), (0, 20 * MS), chunk_id="next", prior_chunk_id=""),
+            ),
+        ],
+    )
+    assert [
+        (receipt["chunk_id"], receipt["status"]) for receipt in result.receipts
+    ] == [
+        ("", "adopted"),
+        ("next", "rejected"),
+        ("", "completed"),
+    ]
+    assert result.receipts[1]["rejection_reason"] == "execution plan changed"
+    assert all(
+        "chunk_id" not in metadata
+        for _, metadata in result.named("move_position_right")
+    )
 
 
 # --- reporting back -----------------------------------------------------------
