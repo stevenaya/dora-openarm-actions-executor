@@ -26,6 +26,70 @@ def values(run_, chunk_id=None, arm="right"):
     return [value for _, value in run_.commands(arm, chunk_id)]
 
 
+@pytest.mark.parametrize(
+    "metadata, fault",
+    [
+        ({"chunk_id": 7}, "chunk_id must be a string"),
+        ({"prior_chunk_id": 7}, "prior_chunk_id must be a string"),
+        ({"episode_attempt_id": 7}, "episode_attempt_id must be a string"),
+        ({"reset": "false"}, "reset must be a bool"),
+        ({"takeover_deadline_ns": True}, "takeover_deadline_ns must be an integer"),
+        ({"takeover_deadline_ns": 1.5e18}, "takeover_deadline_ns must be an integer"),
+    ],
+)
+def test_a_metadata_key_of_the_wrong_type_refuses_the_chunk(
+    monkeypatch, metadata, fault
+):
+    """The chunk is not played and the receipt says which key; the episode goes on."""
+    result = run(
+        monkeypatch,
+        [
+            START,
+            (
+                T0 + 10 * MS,
+                "actions",
+                actions((1, 2), [T0 + 500 * MS, T0 + 510 * MS], **metadata),
+            ),
+        ],
+    )
+    (receipt,) = result.receipts
+    assert receipt["status"] == "rejected"
+    assert receipt["rejection_reason"] == f"invalid chunk: {fault}"
+    assert receipt["chunk_id"] == ("" if "chunk_id" in metadata else "new")
+    assert not result.commands()
+
+
+def test_a_plan_without_an_id_plays_but_cannot_be_named_as_a_prior(monkeypatch):
+    """Without chunk_id the chunk is played; a chunk naming any prior plan is then refused."""
+    nameless = actions((1, 1, 1), (0, 20 * MS, 40 * MS))
+    del nameless["metadata"]["chunk_id"]
+    result = run(
+        monkeypatch,
+        [
+            START,
+            (T0 + 10 * MS, "actions", nameless),
+            # "" claims that there was no plan at all, which is not the case.
+            (
+                T0 + 20 * MS,
+                "actions",
+                actions((5, 5), (0, 20 * MS), chunk_id="next", prior_chunk_id=""),
+            ),
+        ],
+    )
+    assert [
+        (receipt["chunk_id"], receipt["status"]) for receipt in result.receipts
+    ] == [
+        ("", "adopted"),
+        ("next", "rejected"),
+        ("", "completed"),
+    ]
+    assert result.receipts[1]["rejection_reason"] == "execution plan changed"
+    assert all(
+        "chunk_id" not in metadata
+        for _, metadata in result.named("move_position_right")
+    )
+
+
 def adopted_plan(run_, chunk_id="new"):
     """First joint of the plan the executor reported for this chunk."""
     (receipt,) = (
@@ -140,7 +204,7 @@ def test_chunk_waits_for_its_first_row_while_the_old_plan_continues(monkeypatch)
                 actions(
                     (2, 3, 4),
                     [T0 + t * MS for t in (20, 30, 40)],
-                    based_on_chunk_id="old",
+                    prior_chunk_id="old",
                 ),
             ),
         ],
@@ -202,9 +266,7 @@ def test_reset_chunk_blends_in_from_the_last_command_held(monkeypatch, mode):
     events[2] = (
         T0 + 10 * MS,
         "actions",
-        actions(
-            (10, 10), (0, 40 * MS), episode_attempt_id="b", based_on_chunk_id="old"
-        ),
+        actions((10, 10), (0, 40 * MS), episode_attempt_id="b", prior_chunk_id="old"),
     )
     result = run(
         monkeypatch,
@@ -253,7 +315,7 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
             (
                 T0 + 22 * MS,
                 "actions",
-                actions((0, 1), (0, 5), chunk_id="stale", based_on_chunk_id="gone"),
+                actions((0, 1), (0, 5), chunk_id="stale", prior_chunk_id="gone"),
             ),
             (T0 + 23 * MS, "actions", actions((5, 6), (0, 5 * MS), chunk_id="good")),
             # Accepted until 45 ms but arriving at 48 ms.
@@ -388,9 +450,7 @@ def test_stop_ends_the_plan_and_other_episodes_are_fenced_off(monkeypatch):
             (
                 T0 + 5 * MS,
                 "actions",
-                actions(
-                    (9, 9), [T0 + 500 * MS, T0 + 510 * MS], based_on_chunk_id="old"
-                ),
+                actions((9, 9), [T0 + 500 * MS, T0 + 510 * MS], prior_chunk_id="old"),
             ),
             (T0 + 25 * MS, "command", command("stop")),
         ],

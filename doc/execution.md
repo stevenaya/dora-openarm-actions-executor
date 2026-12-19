@@ -59,12 +59,27 @@ as a whole is to be treated.
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `takeover_deadline_ns` | int | no | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
-| `chunk_id` | string | no | Repeated on commands and receipts. |
-| `based_on_chunk_id` | string | no | The chunk is only valid while this plan is the active one (`""`: no plan at all). |
+| `chunk_id` | string | no | The chunk's name, repeated on commands and receipts. See [chunks without an id](#chunks-without-an-id). |
+| `prior_chunk_id` | string | no | The `chunk_id` of the plan this chunk's prior was taken from. The chunk is only valid while that plan is the active one. `""` means: computed while there was no plan at all. Absent: not checked. |
 | `episode_attempt_id` | string | no | The episode the chunk belongs to, see [section 5](#5-episodes). |
 | `reset` | bool | no | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
 
-Other metadata is ignored and not forwarded.
+A key that is present must have exactly the type above (a bool is not an
+integer); otherwise the chunk is rejected as invalid. Other metadata is ignored
+and not forwarded.
+
+#### Chunks without an id
+
+A chunk needs no `chunk_id` to be played: times, deadline, `reset` and the
+episode check work as with one. What is lost is everything that has to name the
+chunk:
+
+| With `chunk_id` | Without (absent or `""`) |
+| --- | --- |
+| The receipts name the chunk. | The receipts carry `chunk_id: ""`; a sender with several chunks under way cannot tell them apart. |
+| Every command carries `chunk_id`. | The commands carry none, so a recording cannot say which chunk a command came from. |
+| A blended command names the chunk it replaces in `blended_chunk_id`. | Not sent when the replaced plan has no id. |
+| A later chunk can name this plan in `prior_chunk_id`. | Nothing can: while a plan without an id is active, every chunk that carries `prior_chunk_id` (and is not a reset chunk) is rejected. |
 
 The times come in two forms, told apart by the first row's `timestamp_ns`:
 
@@ -172,7 +187,7 @@ When the wall clock has reached the time of the plan point under the cursor:
 One command is sent per pass. If the loop is late, the missed points are not
 skipped: they go out one after another without sleeping until the plan has
 caught up. After the last point nothing more is sent; the arm holds the last
-target, and the plan stays "the active plan" for `based_on_chunk_id`.
+target, and the plan stays "the active plan" for `prior_chunk_id`.
 
 Timing uses `asyncio.sleep` on the wall clock. It is not hard real time.
 
@@ -276,7 +291,7 @@ chunk's own key says it. In **either mode**:
 This applies only while the old plan is still running. Once it has finished the
 arm is at rest on its last command and there is nothing to join: the new plan
 starts on its own rows, like the first chunk after Start. Stop-and-go chunks are
-always in this case. `based_on_chunk_id` is not checked for a reset chunk.
+always in this case. `prior_chunk_id` is not checked for a reset chunk.
 
 ### 3.4 After the plan is built
 
@@ -312,9 +327,9 @@ A rejected chunk never disturbs the active plan or the filter.
 
 | Reason | Checked | Condition |
 | --- | --- | --- |
-| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; actions of unequal or zero width; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk. |
+| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; actions of unequal or zero width; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk; a metadata key of the wrong type. |
 | `episode changed` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
-| `execution plan changed` | on arrival | `based_on_chunk_id` is not the active plan's `chunk_id`. Not checked for a reset chunk. |
+| `execution plan changed` | on arrival | `prior_chunk_id` is not the active plan's `chunk_id` (`""` when there is no plan), or the active plan has no id. Not checked for a reset chunk. |
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
 | `selected window expired` | when taken | Absolute times, and now is past the last row. |
 
@@ -341,7 +356,7 @@ A chunk rejected on arrival does not replace the pending chunk.
   executor's episode is the new one. The episode does not decide the join: the
   policy node sends `reset: true` if the new episode starts afresh (see
   [reset chunks](#reset-chunks)), or leaves it out and may name
-  `based_on_chunk_id` if it continues from the running plan.
+  `prior_chunk_id` if it continues from the running plan.
 - Every receipt carries the episode of its own chunk, also when that chunk is
   rejected.
 
@@ -372,7 +387,7 @@ This relies on one ordered source of chunks.
   single point has old weight 1, so the command repeats the held pose and the
   chunk's own target is lost. Use `blend_duration_ms: 0` for single-action
   streams.
-- **`based_on_chunk_id` is checked on arrival only.** If the plan changes
+- **`prior_chunk_id` is checked on arrival only.** If the plan changes
   between arrival and takeover, the chunk is still adopted. A chunk based on the
   pending chunk rather than the active one is rejected.
 - **Row width is not checked against `arms`.** A chunk narrower than
