@@ -385,10 +385,12 @@ def test_receipts_report_the_adopted_plan_and_the_completion(monkeypatch):
         "timestamp_ns": T0,
         "received_timestamp_ns": T0,
         "control_period_ns": 4 * MS,
-        "plan_timestamps_ns": [when for when, _ in sent],
-        "plan_positions": adopted["plan_positions"],
-        "blend_policy_points": 0,
+        "plan": adopted["plan"],
     }
+    # The plan has the rows of an `actions` input, one per command.
+    assert [row["timestamp_ns"] for row in adopted["plan"]] == [
+        when for when, _ in sent
+    ]
     np.testing.assert_allclose(
         first_joint(adopted), [value for _, value in sent], atol=1e-6
     )
@@ -416,9 +418,11 @@ def test_receipts_report_the_adopted_plan_and_the_completion(monkeypatch):
     assert types == [
         {
             **common,
-            "plan_timestamps_ns": pa.list_(pa.int64()),
-            "plan_positions": pa.list_(pa.list_(pa.float64())),
-            "blend_policy_points": pa.int64(),
+            "plan": pa.list_(
+                pa.struct(
+                    [("timestamp_ns", pa.int64()), ("action", pa.list_(pa.float32()))]
+                )
+            ),
         },
         common,
     ]
@@ -526,7 +530,9 @@ def test_commands_are_filtered_but_the_reported_plan_is_not(monkeypatch, filter_
         filter_grippers=False,
     )
 
-    plan = np.asarray(result.receipts[0]["plan_positions"], dtype=np.float32)
+    plan = np.asarray(
+        [row["action"] for row in result.receipts[0]["plan"]], dtype=np.float32
+    )
     output = np.concatenate(
         [
             [value["qpos"] for value, _ in result.named(f"move_position_{arm}")]

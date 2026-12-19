@@ -116,13 +116,11 @@ One struct per message. Keys that do not apply are absent, never null.
 | --- | --- | --- | --- |
 | `chunk_id` | string | always | The chunk concerned (`""` if it had none). |
 | `status` | string | always | `adopted`, `rejected` or `completed`. |
-| `timestamp_ns` | int64 | always | `adopted`: time of the plan's first command. `rejected`: when it was rejected. `completed`: when the last command was out. |
+| `timestamp_ns` | int64 | always | When what the receipt reports happened. `adopted`: the plan's first command (the first row of `plan`). `rejected`: the rejection. `completed`: the last command going out. |
 | `received_timestamp_ns` | int64 | always | When the executor received the chunk. |
 | `control_period_ns` | int64 | `control_hz` set | The period of the control grid, `int(1e9 / control_hz)`. Plan points are multiples of it. |
 | `rejection_reason` | string | `rejected` | See [section 4](#4-rejections). |
-| `plan_timestamps_ns` | list<int64> | `adopted` | Command time of every plan point. |
-| `plan_positions` | list<list<float64>> | `adopted` | Target of every plan point, after blending, **before filtering**. |
-| `blend_policy_points` | int64 | `adopted` | How many of the chunk's own rows lie inside the blend window, ends included; 0 without blending. |
+| `plan` | list<struct{`timestamp_ns`: int64, `action`: list<float32>}> | `adopted` | The plan, in the rows of an `actions` input: one per command, with its command time and its targets after blending, **before filtering**. |
 
 Metadata: `episode_attempt_id` of the chunk concerned; if the chunk named none,
 the executor's current episode; absent if there is none either.

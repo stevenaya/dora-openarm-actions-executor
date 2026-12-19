@@ -134,4 +134,4 @@ def run(monkeypatch, timeline, **settings):
 
 def first_joint(receipt):
     """Return the first joint of every row of an adopted receipt's plan."""
-    return np.asarray(receipt["plan_positions"])[:, 0]
+    return np.asarray([row["action"][0] for row in receipt["plan"]])
