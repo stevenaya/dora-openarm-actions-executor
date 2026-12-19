@@ -99,12 +99,11 @@ Rows need not be equally spaced.
 
 | Key | Present | Meaning |
 | --- | --- | --- |
-| `timestamp` | always | When the command was sent. |
 | `chunk_id` | chunk had one | The chunk the command comes from. |
-| `executor_received_timestamp_ns` | chunk had a `chunk_id` | When the executor received that chunk. |
-| `blend_duration_ns` | chunk had a `chunk_id` | Time from the plan's first command to its last blended one; 0 without blending. |
-| `blend_policy_points` | chunk had a `chunk_id` | How many of the chunk's own rows lie inside the blend window, ends included. |
-| `blended_chunk_id` | commands inside the blend window | The old chunk that is mixed in. |
+| `blended_chunk_id` | commands inside the blend window, old chunk had an id | The old chunk that is mixed in. |
+
+Both are strings and say where the command comes from; nothing else is added.
+The send time is the `timestamp` Dora attaches to every message.
 
 The values are split by position, in the order right, left, over the arms listed
 in `arms`: with `arms: ["left"]` the left arm gets values 0–7.
@@ -123,7 +122,7 @@ One struct per message. Keys that do not apply are absent, never null.
 | `rejection_reason` | string | `rejected` | See [section 4](#4-rejections). |
 | `plan_timestamps_ns` | list<int64> | `adopted` | Command time of every plan point. |
 | `plan_positions` | list<list<float64>> | `adopted` | Target of every plan point, after blending, **before filtering**. |
-| `blend_policy_points` | int64 | `adopted` | As on the commands. |
+| `blend_policy_points` | int64 | `adopted` | How many of the chunk's own rows lie inside the blend window, ends included; 0 without blending. |
 
 Metadata: `episode_attempt_id` of the chunk concerned; if the chunk named none,
 the executor's current episode; absent if there is none either.
@@ -144,8 +143,8 @@ The plan is unfiltered on purpose: a policy that feeds it back as its prior
 
 Two tasks run in one process.
 
-**Reader.** Waits for Dora events. An `actions` event is stamped with
-`executor_received_timestamp_ns` and put in the action slot; a `command` event
+**Reader.** Waits for Dora events. An `actions` event is put in the action slot together with
+the time it was received (reported as `received_timestamp_ns` in its receipts); a `command` event
 goes in the command slot. Each slot holds one event: a newer one replaces an
 unread older one. Any event that is not an input ends the node.
 

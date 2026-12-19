@@ -42,10 +42,11 @@ def command(name, **metadata):
 class Run:
     """Outputs of one simulated run, in send order."""
 
-    def __init__(self, outputs, arrays):
-        """Keep `(name, value, metadata)` and the Arrow array of every output."""
+    def __init__(self, outputs, arrays, times):
+        """Keep `(name, value, metadata)`, the Arrow array and the send time of every output."""
         self.outputs = outputs
         self.arrays = arrays
+        self.times = times
 
     def named(self, name):
         """Return `(value, metadata)` of every output with this name."""
@@ -63,9 +64,10 @@ class Run:
     def commands(self, arm="right", chunk_id=None):
         """Return `(send time, first joint)` of this arm's commands."""
         return [
-            (metadata["timestamp"], value["qpos"][0])
-            for value, metadata in self.named(f"move_position_{arm}")
-            if chunk_id is None or metadata.get("chunk_id") == chunk_id
+            (when, value["qpos"][0])
+            for when, (output, value, metadata) in zip(self.times, self.outputs)
+            if output == f"move_position_{arm}"
+            and (chunk_id is None or metadata.get("chunk_id") == chunk_id)
         ]
 
 
@@ -79,7 +81,7 @@ def run(monkeypatch, timeline, **settings):
     if settings.get("control_hz") is None:
         settings = {**RAW, **settings}
     now = [T0]
-    outputs, arrays = [], []
+    outputs, arrays, times = [], [], []
     waiting = sorted(timeline, key=lambda item: item[0])
     action_queue, command_queue = asyncio.Queue(), asyncio.Queue()
 
@@ -89,7 +91,7 @@ def run(monkeypatch, timeline, **settings):
             _, kind, event = waiting.pop(0)
             if kind == "actions":
                 # The Dora reader stamps arrival and keeps only the newest chunk.
-                event["metadata"]["executor_received_timestamp_ns"] = now[0]
+                event["received_ns"] = now[0]
                 executor._put_latest(action_queue, event)
             else:
                 command_queue.put_nowait(event)
@@ -116,6 +118,7 @@ def run(monkeypatch, timeline, **settings):
         def send_output(self, name, value, metadata):
             outputs.append((name, value.to_pylist()[0], dict(metadata)))
             arrays.append((name, value))
+            times.append(now[0])
 
     monkeypatch.setattr(executor, "_next_input", next_input)
     monkeypatch.setattr(executor.time, "time_ns", lambda: now[0])
@@ -126,7 +129,7 @@ def run(monkeypatch, timeline, **settings):
                 Node(), action_queue, command_queue, Settings(**settings)
             )
         )
-    return Run(outputs, arrays)
+    return Run(outputs, arrays, times)
 
 
 def first_joint(receipt):

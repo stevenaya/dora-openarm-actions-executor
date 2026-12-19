@@ -140,8 +140,12 @@ class _Executor:
         # How long building a plan takes on this machine, measured as it runs.
         self.build_ns = 0
 
-    def receipt(self, metadata, status, timestamp_ns, plan=None, **extra):
-        """Publish one message for a chunk event."""
+    def receipt(self, source, status, timestamp_ns, plan=None, **extra):
+        """Publish one message for a chunk, given as a Chunk or as its input event."""
+        if isinstance(source, Chunk):
+            metadata, received_ns = source.metadata, source.received_ns
+        else:
+            metadata, received_ns = source["metadata"], source.get("received_ns")
         # Keys that do not apply are left out, so Arrow never sees a None inside the struct.
         # A refused chunk may carry anything under these keys.
         chunk_id, attempt_id = (
@@ -153,8 +157,8 @@ class _Executor:
             "status": status,
             "timestamp_ns": int(timestamp_ns),
         }
-        if "executor_received_timestamp_ns" in metadata:
-            value["received_timestamp_ns"] = metadata["executor_received_timestamp_ns"]
+        if received_ns is not None:
+            value["received_timestamp_ns"] = received_ns
         if self.grid_ns is not None:
             value["control_period_ns"] = self.grid_ns
         # The receipt belongs to its chunk's episode, whatever runs by now.
@@ -166,11 +170,12 @@ class _Executor:
             {} if attempt_id is None else {"episode_attempt_id": attempt_id},
         )
 
-    def reject(self, metadata, reason):
-        """Drop a chunk; every reason but a stale episode is reported."""
+    def reject(self, source, reason):
+        """Drop a chunk (a Chunk or its input event); every reason but a stale episode is reported."""
+        metadata = source.metadata if isinstance(source, Chunk) else source["metadata"]
         print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
         if reason != "episode changed":
-            self.receipt(metadata, "rejected", time.time_ns(), rejection_reason=reason)
+            self.receipt(source, "rejected", time.time_ns(), rejection_reason=reason)
 
     def lifecycle(self, event, action_queue):
         """Apply a Start or Stop command: forget every plan and the filter state."""
@@ -188,7 +193,7 @@ class _Executor:
         except ChunkError as error:
             metadata = event["metadata"]
             self.reject(
-                metadata,
+                event,
                 "episode changed"
                 if metadata_fault(metadata) is None
                 and self.scheduler.episode_changed(metadata)
@@ -197,7 +202,7 @@ class _Executor:
             return
         reason = self.scheduler.submit(chunk)
         if reason:
-            self.reject(chunk.metadata, reason)
+            self.reject(chunk, reason)
 
     def send_due(self):
         """Send the active plan's next command if its time has come."""
@@ -211,7 +216,8 @@ class _Executor:
             position = self.lowpass.step(position)
             if not self.settings.filter_grippers:
                 position[7::8] = active.positions[index, 7::8]
-        metadata = {**self.command_metadata, "timestamp": time.time_ns()}
+        # Dora stamps the send time itself; the command only says where it comes from.
+        metadata = dict(self.command_metadata)
         if scheduler.blended_chunk_id is not None and index < scheduler.blend_steps:
             metadata["blended_chunk_id"] = scheduler.blended_chunk_id
         offset = 0
@@ -229,7 +235,7 @@ class _Executor:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
             self.receipt(
-                active.metadata,
+                active,
                 "adopted",
                 active.times_ns[0],
                 plan=active,
@@ -238,7 +244,7 @@ class _Executor:
         if not scheduler.running:
             # Both arms' final commands have been sent. Hold those targets until
             # the next chunk; this is not a physical joint-settling acknowledgement.
-            self.receipt(active.metadata, "completed", time.time_ns())
+            self.receipt(active, "completed", time.time_ns())
 
     def adopt_pending(self):
         """Turn the pending chunk into the active plan once it is due, or reject it."""
@@ -247,7 +253,7 @@ class _Executor:
         # Waiting for the next command only helps while it is less than half a period away.
         chunk, reason = scheduler.take(now_ns, min(self.build_ns, self.period_ns // 2))
         if reason:
-            self.reject(chunk.metadata, reason)
+            self.reject(chunk, reason)
         if reason or chunk is None:
             return
         if (
@@ -266,17 +272,8 @@ class _Executor:
             self.grid_ns,
             self.build_ns,
         )
-        self.command_metadata = {}
-        if "chunk_id" in chunk.metadata:
-            self.command_metadata.update(
-                chunk_id=chunk.metadata["chunk_id"],
-                blend_duration_ns=scheduler.blend_duration_ns,
-                blend_policy_points=scheduler.blend_policy_points,
-            )
-            if "executor_received_timestamp_ns" in chunk.metadata:
-                self.command_metadata["executor_received_timestamp_ns"] = (
-                    chunk.metadata["executor_received_timestamp_ns"]
-                )
+        chunk_id = chunk.metadata.get("chunk_id")
+        self.command_metadata = {"chunk_id": chunk_id} if chunk_id else {}
         # Rises at once, falls slowly.
         elapsed_ns = time.time_ns() - now_ns
         self.build_ns = max(elapsed_ns, (9 * self.build_ns + elapsed_ns) // 10)
@@ -328,8 +325,7 @@ async def _main_dora(node, action_queue, command_queue, executor_task):
             break
 
         if event["id"] == "actions":
-            event["metadata"] = dict(event["metadata"])
-            event["metadata"]["executor_received_timestamp_ns"] = time.time_ns()
+            event["received_ns"] = time.time_ns()
             _put_latest(action_queue, event)
         elif event["id"] == "command":
             _put_latest(command_queue, event)

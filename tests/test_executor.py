@@ -178,9 +178,8 @@ def test_handoff_keeps_the_command_period_and_joins_the_old_plan(monkeypatch, mo
     if mode == "blend":
         # The old plan, read at 12 and 16 ms (1.2 and 1.6), fades out over 8 ms.
         np.testing.assert_allclose(new[:3], [1.2, 0.5 * 1.6 + 0.5 * 10, 10], atol=1e-5)
-        assert (
-            first["blended_chunk_id"] == "old" and first["blend_duration_ns"] == 8 * MS
-        )
+        # A command says where it comes from and nothing else.
+        assert first == {"chunk_id": "new", "blended_chunk_id": "old"}
     else:
         # The curve starts on the old plan's point at 12 ms and goes on to the new rows.
         np.testing.assert_allclose([new[0], new[-1]], [1.2, 10], atol=1e-5)
