@@ -119,32 +119,28 @@ class Chunk:
         if rows == 0:
             raise ChunkError("no action rows")
         try:
-            positions = np.asarray(value.flatten(), dtype=np.float32)
-            width = len(value[0])
-        except (AttributeError, TypeError, ValueError) as error:
-            raise ChunkError(f"value is not list<float32> rows: {error}") from None
+            # A null time turns the column into floats and fails the integer check.
+            times = value.field("timestamp_ns").to_numpy(zero_copy_only=False)
+            actions = value.field("action")
+            positions = np.asarray(actions.flatten(), dtype=np.float32)
+            width = len(actions[0])
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ChunkError(
+                f"value is not rows of {{timestamp_ns, action}}: {error}"
+            ) from None
         if width == 0 or positions.size != rows * width:
             raise ChunkError("action rows must be non-empty and of equal length")
-        if "row_timestamps_ns" not in metadata:
-            raise ChunkError("missing row_timestamps_ns")
-        times = np.asarray(metadata["row_timestamps_ns"])
-        if times.ndim != 1:
-            raise ChunkError("row_timestamps_ns must be a list")
-        if len(times) != rows:
-            raise ChunkError(
-                f"row_timestamps_ns has {len(times)} entries for {rows} action rows"
-            )
         if times.dtype.kind not in "iu":
-            raise ChunkError("row_timestamps_ns must be integers")
+            raise ChunkError("timestamp_ns must be integers")
         times = times.astype(np.int64)
         if times[0] < 0:
-            raise ChunkError("row_timestamps_ns must not be negative")
+            raise ChunkError("timestamp_ns must not be negative")
         if np.any(np.diff(times) <= 0):
-            raise ChunkError("row_timestamps_ns must be strictly increasing")
+            raise ChunkError("timestamp_ns must be strictly increasing")
         timed = bool(times[0] > 0)
         deadline = metadata.get("takeover_deadline_ns")
         if deadline is not None and not timed:
-            raise ChunkError("takeover_deadline_ns requires absolute row_timestamps_ns")
+            raise ChunkError("takeover_deadline_ns requires absolute times")
         return cls(
             positions.reshape(rows, width),
             times,

@@ -276,7 +276,7 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
         (
             "invalid",
             "rejected",
-            "invalid chunk: row_timestamps_ns must be strictly increasing",
+            "invalid chunk: timestamp_ns must be strictly increasing",
         ),
         ("stale", "rejected", "execution plan changed"),
         ("good", "adopted", None),

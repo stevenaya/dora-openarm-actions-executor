@@ -41,7 +41,7 @@ sends one position command per arm at each plan point.
 
 A policy that sends one action at a time should use
 `{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}` and
-`row_timestamps_ns: [0]`.
+a single row with `timestamp_ns: 0`.
 
 [doc/execution.md](doc/execution.md) describes the loop, every branch, the
 message formats and the edge cases.
