@@ -26,6 +26,7 @@ from dora_openarm_actions_executor import config, filters
 from dora_openarm_actions_executor.trajectory import (
     Chunk,
     ChunkError,
+    metadata_fault,
     TrajectoryScheduler,
 )
 
@@ -142,8 +143,13 @@ class _Executor:
     def receipt(self, metadata, status, timestamp_ns, plan=None, **extra):
         """Publish one message for a chunk event."""
         # Keys that do not apply are left out, so Arrow never sees a None inside the struct.
+        # A refused chunk may carry anything under these keys.
+        chunk_id, attempt_id = (
+            metadata.get("chunk_id"),
+            metadata.get("episode_attempt_id"),
+        )
         value = {
-            "chunk_id": metadata.get("chunk_id", ""),
+            "chunk_id": chunk_id if isinstance(chunk_id, str) else "",
             "status": status,
             "timestamp_ns": int(timestamp_ns),
         }
@@ -152,7 +158,8 @@ class _Executor:
         if self.grid_ns is not None:
             value["control_period_ns"] = self.grid_ns
         # The receipt belongs to its chunk's episode, whatever runs by now.
-        attempt_id = metadata.get("episode_attempt_id", self.scheduler.attempt_id)
+        if not isinstance(attempt_id, str):
+            attempt_id = self.scheduler.attempt_id
         self.node.send_output(
             "receipt",
             _receipt_array(value, plan, extra),
@@ -183,7 +190,8 @@ class _Executor:
             self.reject(
                 metadata,
                 "episode changed"
-                if self.scheduler.episode_changed(metadata)
+                if metadata_fault(metadata) is None
+                and self.scheduler.episode_changed(metadata)
                 else f"invalid chunk: {error}",
             )
             return

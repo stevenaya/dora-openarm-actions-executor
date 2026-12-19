@@ -6,6 +6,25 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 
+# Every metadata key the executor reads, with the one type it may have.
+_METADATA_TYPES = {
+    "chunk_id": (str, "a string"),
+    "prior_chunk_id": (str, "a string"),
+    "episode_attempt_id": (str, "a string"),
+    "reset": (bool, "a bool"),
+    "takeover_deadline_ns": (int, "an integer"),
+}
+
+
+def metadata_fault(metadata):
+    """Say which key of an `actions` metadata has the wrong type, or None."""
+    for key, (kind, name) in _METADATA_TYPES.items():
+        # Exact type: a bool is not accepted as an integer.
+        if key in metadata and type(metadata[key]) is not kind:
+            return f"{key} must be {name}"
+    return None
+
+
 class ChunkError(ValueError):
     """An `actions` input that violates the input contract."""
 
@@ -115,6 +134,9 @@ class Chunk:
     def from_event(cls, event):
         """Parse and validate one `actions` input; raise ChunkError on a violation."""
         value, metadata = event["value"], event["metadata"]
+        fault = metadata_fault(metadata)
+        if fault:
+            raise ChunkError(fault)
         rows = len(value)
         if rows == 0:
             raise ChunkError("no action rows")
@@ -146,7 +168,7 @@ class Chunk:
             times,
             timed,
             metadata,
-            None if deadline is None else int(deadline),
+            deadline,
             event,
         )
 
@@ -187,15 +209,16 @@ class TrajectoryScheduler:
         metadata = chunk.metadata
         if self.episode_changed(metadata):
             return "episode changed"
-        current_id = (
-            self.active.metadata.get("chunk_id", "") if self.active is not None else ""
-        )
-        if (
-            "based_on_chunk_id" in metadata
-            and not metadata.get("reset")
-            and metadata["based_on_chunk_id"] != current_id
-        ):
-            return "execution plan changed"
+        if "prior_chunk_id" in metadata and not metadata.get("reset"):
+            # "" names the state without any plan. A plan without an id has no
+            # name, so no prior can claim to come from it.
+            current_id = (
+                ""
+                if self.active is None
+                else self.active.metadata.get("chunk_id") or None
+            )
+            if metadata["prior_chunk_id"] != current_id:
+                return "execution plan changed"
         self.pending = chunk
         return None
 
