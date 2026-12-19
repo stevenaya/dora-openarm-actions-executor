@@ -124,6 +124,7 @@ class Chunk:
     metadata: dict
     deadline_ns: int | None = None  # adopted later than this: rejected
     owner: object = None
+    received_ns: int | None = None  # when the reader took the chunk from Dora
 
     @property
     def takeover_ns(self):
@@ -170,6 +171,7 @@ class Chunk:
             metadata,
             deadline,
             event,
+            event.get("received_ns"),
         )
 
 
