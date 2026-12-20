@@ -12,6 +12,7 @@ _METADATA_TYPES = {
     "chunk_id": (str, "a string"),
     "prior_chunk_id": (str, "a string"),
     "episode_attempt_id": (str, "a string"),
+    "start_attempt_id": (str, "a string"),
     "reset": (bool, "a bool"),
     "takeover_deadline_ns": (int, "an integer"),
 }
@@ -253,7 +254,7 @@ class TrajectoryScheduler:
     def __init__(self):
         """Start without an active episode or trajectory."""
         self.active = self.pending = None
-        self.attempt_id = None
+        self.attempt_id = self.start_id = None
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
         # What the adopted receipt reports: the active plan, led by the rows
@@ -263,24 +264,25 @@ class TrajectoryScheduler:
     def clear(self, metadata):
         """Discard the current and pending trajectories on a lifecycle command."""
         self.active = self.pending = None
-        self.attempt_id = metadata.get("episode_attempt_id")
+        # The command's episode: what a chunk has to name as its Start, and the
+        # episode of the plans until a chunk names another one.
+        self.start_id = self.attempt_id = metadata.get("episode_attempt_id")
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
         self.reported = None
 
     def episode_changed(self, metadata):
-        """Whether Start fenced this chunk off before any trajectory was adopted."""
+        """Whether the chunk was asked for under another Start than the last one."""
         return (
-            self.active is None
-            and self.attempt_id is not None
-            and metadata.get("episode_attempt_id") != self.attempt_id
+            self.start_id is not None
+            and metadata.get("start_attempt_id") != self.start_id
         )
 
     def submit(self, chunk):
-        """Fence Start's first chunk, then accept task changes from the ordered action stream.
+        """Fence off another Start's chunks; accept task changes from the action stream.
 
-        A new episode on a running plan is joined like any other chunk: only the
-        chunk's own `reset` says that it was not computed from that plan.
+        A new episode under the same Start is joined like any other chunk: only
+        the chunk's own `reset` says that it was not computed from the plan.
         """
         metadata = chunk.metadata
         if self.episode_changed(metadata):

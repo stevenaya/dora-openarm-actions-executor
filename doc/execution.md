@@ -80,6 +80,7 @@ key is optional.
 | `chunk_id` | string | The chunk's name, repeated on commands and receipts. See [chunks without an id](#chunks-without-an-id). |
 | `prior_chunk_id` | string | The `chunk_id` of the plan this chunk's prior was taken from. The chunk is only valid while that plan is the active one. `""` means: computed while there was no plan at all. Absent: not checked. |
 | `episode_attempt_id` | string | The episode the chunk belongs to, see [section 5](#5-episodes). |
+| `start_attempt_id` | string | The episode the last Start named when the chunk was asked for, see [section 5](#5-episodes). |
 | `reset` | bool | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
 
 An optional key that is present must have exactly the type above (a bool is not an
@@ -377,16 +378,20 @@ A chunk rejected on arrival does not replace the pending chunk.
 
 ## 5. Episodes
 
-`start` may name an episode (`episode_attempt_id`). Chunks may name theirs.
+`start` may name an episode (`episode_attempt_id`). A chunk names two: the
+episode it belongs to (`episode_attempt_id`), and the one the last Start named
+when it was asked for (`start_attempt_id`). They differ once the task has
+changed without a Start, which gives the chunks a new episode but not a new
+Start.
 
-- **After Start, before any plan is active:** a chunk whose episode differs from
-  the one Start named (including a chunk that names none) is dropped as
-  `episode changed`, silently. This keeps late results of the previous episode
-  out. If Start named no episode, nothing is fenced off.
-- **Once a plan is active:** a chunk naming a different episode is a task
-  switch. It is accepted and joined like any other chunk, and from then on the
-  executor's episode is the new one. The episode does not decide the join: the
-  policy node sends `reset: true` if the new episode starts afresh (see
+- **Another Start's chunk:** a chunk whose `start_attempt_id` differs from the
+  episode the last Start named (including a chunk that names none) is dropped as
+  `episode changed`, silently, whenever it arrives. This keeps late results of
+  an earlier Start out. If Start named no episode, nothing is fenced off.
+- **Another episode under the same Start** is a task switch, also before the
+  first plan. The chunk is accepted and joined like any other, and from then on
+  the executor's episode is the new one. The episode does not decide the join:
+  the policy node sends `reset: true` if the new episode starts afresh (see
   [reset chunks](#reset-chunks)), or leaves it out and may name
   `prior_chunk_id` if it continues from the running plan.
 - Every receipt carries the episode of its own chunk, also when that chunk is

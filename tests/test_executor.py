@@ -200,12 +200,24 @@ def test_reset_chunk_blends_in_from_the_last_command_held(monkeypatch, mode):
         (
             T0,
             "actions",
-            actions((0, 4), (0, 40 * MS), chunk_id="old", episode_attempt_id="a"),
+            actions(
+                (0, 4),
+                (0, 40 * MS),
+                chunk_id="old",
+                episode_attempt_id="a",
+                start_attempt_id="a",
+            ),
         ),
         (
             T0 + 10 * MS,
             "actions",
-            actions((10, 10), (0, 40 * MS), episode_attempt_id="b", reset=True),
+            actions(
+                (10, 10),
+                (0, 40 * MS),
+                episode_attempt_id="b",
+                start_attempt_id="a",
+                reset=True,
+            ),
         ),
     ]
     result = run(
@@ -240,7 +252,13 @@ def test_reset_chunk_blends_in_from_the_last_command_held(monkeypatch, mode):
     events[2] = (
         T0 + 10 * MS,
         "actions",
-        actions((10, 10), (0, 40 * MS), episode_attempt_id="b", prior_chunk_id="old"),
+        actions(
+            (10, 10),
+            (0, 40 * MS),
+            episode_attempt_id="b",
+            start_attempt_id="a",
+            prior_chunk_id="old",
+        ),
     )
     result = run(
         monkeypatch,
@@ -438,6 +456,7 @@ def test_receipts_report_the_adopted_plan_and_the_completion(monkeypatch):
                     (0, 10 * MS, 20 * MS),
                     chunk_id="chunk",
                     episode_attempt_id="attempt",
+                    start_attempt_id="attempt",
                 ),
             ),
         ],
@@ -668,8 +687,8 @@ def test_stop_ends_the_plan_and_other_episodes_are_fenced_off(monkeypatch):
     assert [(r["chunk_id"], r["status"]) for r in result.receipts] == [
         ("old", "adopted")
     ]
-    # After Start a chunk of the previous episode is ignored without a receipt. A new
-    # episode arriving on the action stream is taken as it is; its receipt names it.
+    # A chunk asked for under another Start is ignored without a receipt, whenever it
+    # comes. A new episode under this Start is taken as it is; its receipt names it.
     result = run(
         monkeypatch,
         [
@@ -678,7 +697,11 @@ def test_stop_ends_the_plan_and_other_episodes_are_fenced_off(monkeypatch):
                 T0 + MS,
                 "actions",
                 actions(
-                    (0, 1), (0, 5 * MS), chunk_id="stale", episode_attempt_id="previous"
+                    (0, 1),
+                    (0, 5 * MS),
+                    chunk_id="stale",
+                    episode_attempt_id="previous",
+                    start_attempt_id="previous",
                 ),
             ),
             (
@@ -689,13 +712,30 @@ def test_stop_ends_the_plan_and_other_episodes_are_fenced_off(monkeypatch):
                     [10 * MS * i for i in range(5)],
                     chunk_id="a",
                     episode_attempt_id="a",
+                    start_attempt_id="a",
+                ),
+            ),
+            (
+                T0 + 12 * MS,
+                "actions",
+                actions(
+                    (9, 9),
+                    (0, 5 * MS),
+                    chunk_id="late",
+                    episode_attempt_id="previous",
+                    start_attempt_id="previous",
+                    reset=True,
                 ),
             ),
             (
                 T0 + 15 * MS,
                 "actions",
                 actions(
-                    (1, 2), (T0, T0 + 5 * MS), chunk_id="b", episode_attempt_id="b"
+                    (1, 2),
+                    (T0, T0 + 5 * MS),
+                    chunk_id="b",
+                    episode_attempt_id="b",
+                    start_attempt_id="a",
                 ),
             ),
         ],
@@ -705,6 +745,32 @@ def test_stop_ends_the_plan_and_other_episodes_are_fenced_off(monkeypatch):
         ("b", "rejected", {"episode_attempt_id": "b"}),
         ("a", "completed", {"episode_attempt_id": "a"}),
     ]
+    assert 9 not in values(result)
+    # The task may change before the first plan: the chunk names the new episode
+    # and still the Start it was asked for under, and is played.
+    result = run(
+        monkeypatch,
+        [
+            (T0, "command", command("start", episode_attempt_id="a")),
+            (
+                T0 + MS,
+                "actions",
+                actions(
+                    (3, 4),
+                    (0, 5 * MS),
+                    chunk_id="b",
+                    episode_attempt_id="b",
+                    start_attempt_id="a",
+                    reset=True,
+                ),
+            ),
+        ],
+    )
+    assert [(r["chunk_id"], r["status"], m) for r, m in result.named("receipt")] == [
+        ("b", "adopted", {"episode_attempt_id": "b"}),
+        ("b", "completed", {"episode_attempt_id": "b"}),
+    ]
+    assert values(result) == [3, 4]
 
 
 # --- filters ------------------------------------------------------------------
