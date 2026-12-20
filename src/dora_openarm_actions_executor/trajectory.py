@@ -151,7 +151,6 @@ class Chunk:
     metadata: dict
     deadline_ns: int | None = None  # adopted later than this: rejected
     received_ns: int | None = None  # when the reader took the chunk from Dora
-    owner: object = None  # the input event, kept while its buffers are read
 
     @cached_property
     def width(self):
@@ -244,7 +243,6 @@ class Chunk:
             metadata=metadata,
             deadline_ns=deadline,
             received_ns=event.get("received_ns"),
-            owner=event,
         )
 
 
