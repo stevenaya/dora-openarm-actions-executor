@@ -217,6 +217,10 @@ class Chunk:
                     f"action.{name} rows must hold {width} values each, "
                     "the sum of action_part_sizes"
                 )
+        for name, column in zip(fields, columns):
+            # A null counts as well: Arrow hands it over as NaN.
+            if not np.isfinite(column).all():
+                raise ChunkError(f"action.{name} must hold finite values only")
         if times.dtype.kind not in "iu":
             raise ChunkError("timestamp_ns must be integers")
         times = times.astype(np.int64)

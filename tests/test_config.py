@@ -68,6 +68,9 @@ def test_bad_settings_stop_the_node_before_it_starts(monkeypatch):
             load(control_hz=None, filter_mode=filter_mode)
     for filter_mode in ("ewa", "off"):
         assert load(control_hz=None, filter_mode=filter_mode).control_hz is None
+    # An arm named twice matches no chunk: every one would be rejected.
+    with pytest.raises(config.ConfigError, match="once each"):
+        load(arms=["right", "right"])
     # The biquad cutoff has to stay below half the command rate.
     with pytest.raises(config.ConfigError, match="less than half control_hz"):
         load(filter_cutoff_hz=125)

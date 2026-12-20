@@ -51,6 +51,12 @@ class Settings(BaseModel):
     ewa_alpha: float = Field(0.5, gt=0, le=1)
 
     @model_validator(mode="after")
+    def _each_arm_once(self):
+        if len(set(self.arms)) != len(self.arms):
+            raise ValueError("arms must list 'right' and/or 'left' once each")
+        return self
+
+    @model_validator(mode="after")
     def _filter_fits_the_command_rate(self):
         # `causal` and `one-euro` are designed for a fixed command rate.
         if self.control_hz is None:

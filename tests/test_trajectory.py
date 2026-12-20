@@ -70,6 +70,11 @@ def test_a_value_that_is_not_timed_action_rows_is_refused():
                 "metadata": {**parts, "action_part_sizes": [8]},
             }
         )
+    # A value that is no number would be commanded as it is, and stay in the filter.
+    for bad in (float("nan"), float("inf"), None):
+        broken = pa.array([[0.0] * 16, [bad] + [1.0] * 15], type=pa.list_(pa.float32()))
+        with pytest.raises(ChunkError, match="action.qpos must hold finite values"):
+            Chunk.from_event({"value": value([0, 1], qpos=broken), "metadata": parts})
     ragged = pa.array([[0.0] * 16, [1.0] * 15], type=pa.list_(pa.float32()))
     with pytest.raises(ChunkError, match="action.qvel rows must hold 16 values"):
         Chunk.from_event(

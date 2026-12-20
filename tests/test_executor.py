@@ -323,6 +323,28 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
     assert values(result) == [5, 6] and offsets(result) == [23, 28]
 
 
+def test_a_value_that_is_no_number_never_reaches_the_arms(monkeypatch):
+    """Commanded, it would also stay in the filter and spoil every command after it."""
+    result = run(
+        monkeypatch,
+        [
+            START,
+            (T0 + 5 * MS, "actions", actions((float("nan"),), (0,), chunk_id="nan")),
+            (T0 + 50 * MS, "actions", actions((1, 2), (0, 10 * MS), chunk_id="good")),
+        ],
+        control_hz=250.0,
+    )
+    assert [
+        (r["chunk_id"], r["status"], r.get("rejection_reason")) for r in result.receipts
+    ] == [
+        ("nan", "rejected", "invalid chunk: action.qpos must hold finite values only"),
+        ("good", "adopted", None),
+        ("good", "completed", None),
+    ]
+    assert values(result, "nan") == []
+    assert values(result) and np.isfinite(values(result)).all()
+
+
 def test_metadata_of_the_wrong_type_is_refused_with_a_receipt(monkeypatch):
     """A key of the wrong type refuses the chunk; its receipt still fits the receipt table."""
     rows = [T0 + 500 * MS, T0 + 510 * MS]

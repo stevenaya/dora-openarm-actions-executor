@@ -367,7 +367,11 @@ Three cases produce **no receipt at all**:
 - a chunk that arrives while the node is disabled;
 - a chunk that is replaced before its turn: an unread chunk in the action slot
   replaced by a newer one, or the pending chunk replaced by a newer accepted
-  chunk.
+  chunk;
+- with `control_hz`, a plan that is replaced before its first command: `adopted`
+  is sent with that command, up to one control period after the plan was
+  built, and a newer chunk taken within that time takes its place. A caller
+  that waits for every receipt before it sends the next chunk never sees this.
 
 A chunk rejected on arrival does not replace the pending chunk.
 
