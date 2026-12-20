@@ -189,9 +189,9 @@ class _Executor:
         )
 
     def reject(self, metadata, received_ns, reason):
-        """Drop a chunk; every reason but a stale episode is reported."""
+        """Drop a chunk; every reason but another Start is reported."""
         print(f"Dropped chunk={metadata.get('chunk_id')}: {reason}", flush=True)
-        if reason != "episode changed":
+        if reason != "another start":
             self.receipt(
                 metadata,
                 received_ns,
@@ -219,8 +219,8 @@ class _Executor:
         fault = metadata_fault(metadata)
         if fault:
             reason = f"invalid chunk: {fault}"
-        elif self.scheduler.episode_changed(metadata):
-            reason = "episode changed"
+        elif self.scheduler.from_another_start(metadata):
+            reason = "another start"
         else:
             try:
                 reason = self.scheduler.submit(self.parse(event))

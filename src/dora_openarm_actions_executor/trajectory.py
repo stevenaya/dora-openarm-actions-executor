@@ -271,7 +271,7 @@ class TrajectoryScheduler:
         self.blended_chunk_id = None
         self.reported = None
 
-    def episode_changed(self, metadata):
+    def from_another_start(self, metadata):
         """Whether the chunk was asked for under another Start than the last one."""
         return (
             self.start_id is not None
@@ -285,8 +285,8 @@ class TrajectoryScheduler:
         the chunk's own `reset` says that it was not computed from the plan.
         """
         metadata = chunk.metadata
-        if self.episode_changed(metadata):
-            return "episode changed"
+        if self.from_another_start(metadata):
+            return "another start"
         if "prior_chunk_id" in metadata and not metadata.get("reset"):
             # "" names the state without any plan. A plan without an id has no
             # name, so no prior can claim to come from it.

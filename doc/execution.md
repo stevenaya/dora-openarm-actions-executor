@@ -345,7 +345,7 @@ A rejected chunk never disturbs the active plan or the filter.
 | Reason | Checked | Condition |
 | --- | --- | --- |
 | `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; `action` without `qpos`; `action_parts` and `action_part_sizes` missing, of unequal length, with a repeated name or a size below 1; parts that are not the configured `arms`; a field whose rows do not hold the sum of the part sizes; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk; a metadata key of the wrong type. |
-| `episode changed` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
+| `another start` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
 | `execution plan changed` | on arrival | `prior_chunk_id` is not the active plan's `chunk_id` (`""` when there is no plan), or the active plan has no id. Not checked for a reset chunk. |
 | `action layout changed` | on arrival | The chunk's action fields (names or order) or parts (names, order or sizes) differ from the active plan's, running or finished. Only Start and Stop, which forget the plan, allow another layout. |
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
@@ -354,7 +354,7 @@ A rejected chunk never disturbs the active plan or the filter.
 The checks on arrival run in this order, and the first that fails decides:
 
 1. the types of the metadata keys (`invalid chunk`);
-2. the episode (`episode changed`);
+2. the Start (`another start`);
 3. the value (`invalid chunk`);
 4. `prior_chunk_id` (`execution plan changed`);
 5. the action fields and parts (`action layout changed`).
@@ -364,7 +364,7 @@ episode is dropped silently even if its value is invalid as well.
 
 Three cases produce **no receipt at all**:
 
-- `episode changed`;
+- `another start`;
 - a chunk that arrives while the node is disabled;
 - a chunk that is replaced before its turn: an unread chunk in the action slot
   replaced by a newer one, or the pending chunk replaced by a newer accepted
@@ -386,7 +386,7 @@ Start.
 
 - **Another Start's chunk:** a chunk whose `start_attempt_id` differs from the
   episode the last Start named (including a chunk that names none) is dropped as
-  `episode changed`, silently, whenever it arrives. This keeps late results of
+  `another start`, silently, whenever it arrives. This keeps late results of
   an earlier Start out. If Start named no episode, nothing is fenced off.
 - **Another episode under the same Start** is a task switch, also before the
   first plan. The chunk is accepted and joined like any other, and from then on
