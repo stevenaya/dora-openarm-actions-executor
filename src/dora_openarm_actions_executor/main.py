@@ -115,42 +115,28 @@ def _rows(values, width):
     )
 
 
-def _receipt_array(value, plan, before):
+def _receipt_array(value, plan):
     """Build one receipt; a plan goes in from its arrays, without Python lists.
 
     The plan has the rows of an `actions` input: `{timestamp_ns, action}`.
-    `before`, the old plan's commanded rows up to the takeover, leads it.
     """
     fields = {name: _receipt_scalar(name, item) for name, item in value.items()}
     if plan is not None:
-        times, values = plan.times_ns, plan.values
-        if before is not None:
-            times = np.concatenate((before[0], times))
-            values = np.concatenate((before[1], values))
         action = pa.StructArray.from_arrays(
             [
-                _rows(values[:, plan.columns(name)], width)
-                for name, width in plan.fields
+                _rows(plan.values[:, plan.columns(name)], plan.width)
+                for name in plan.fields
             ],
-            names=[name for name, _ in plan.fields],
+            names=list(plan.fields),
         )
         fields["plan"] = pa.ListArray.from_arrays(
-            np.array([0, len(times)], dtype=np.int32),
+            np.array([0, len(plan.times_ns)], dtype=np.int32),
             pa.StructArray.from_arrays(
-                [pa.array(times.astype(np.int64, copy=False)), action],
+                [pa.array(plan.times_ns.astype(np.int64, copy=False)), action],
                 names=["timestamp_ns", "action"],
             ),
         )
     return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
-
-
-def _gripper_columns(fields):
-    """Columns of every field's grippers: the last of each arm's eight values."""
-    columns, start = [], 0
-    for _, width in fields:
-        columns.extend(range(start + 7, start + width, 8))
-        start += width
-    return columns
 
 
 class _Executor:
@@ -173,20 +159,11 @@ class _Executor:
         self.enabled = False
         self.lowpass = filters.build(settings)
         self.command_metadata = {}
-        self.last_sent = None
+        self.last_values = None
         # How long building a plan takes on this machine, measured as it runs.
         self.build_ns = 0
 
-    def receipt(
-        self,
-        metadata,
-        received_ns,
-        status,
-        timestamp_ns,
-        plan=None,
-        before=None,
-        **more,
-    ):
+    def receipt(self, metadata, received_ns, status, timestamp_ns, plan=None, **more):
         """Publish one message for the chunk that came with `metadata` at `received_ns`."""
         # A refused chunk may carry anything under these two keys.
         chunk_id = metadata.get("chunk_id")
@@ -207,7 +184,7 @@ class _Executor:
             attempt_id = self.scheduler.attempt_id
         self.node.send_output(
             "receipt",
-            _receipt_array(value, plan, before),
+            _receipt_array(value, plan),
             {} if attempt_id is None else {"episode_attempt_id": attempt_id},
         )
 
@@ -246,11 +223,21 @@ class _Executor:
             reason = "episode changed"
         else:
             try:
-                reason = self.scheduler.submit(Chunk.from_event(event))
+                reason = self.scheduler.submit(self.parse(event))
             except ChunkError as error:
                 reason = f"invalid chunk: {error}"
         if reason:
             self.reject(metadata, event.get("received_ns"), reason)
+
+    def parse(self, event):
+        """Parse one `actions` input whose parts are exactly this executor's arms."""
+        chunk = Chunk.from_event(event)
+        parts = [name for name, _ in chunk.parts]
+        if sorted(parts) != sorted(self.settings.arms):
+            raise ChunkError(
+                f"action_parts {parts} are not the arms {self.settings.arms}"
+            )
+        return chunk
 
     def send_due(self):
         """Send the active plan's next command if its time has come."""
@@ -264,24 +251,17 @@ class _Executor:
         if self.lowpass is not None:
             values = self.lowpass.step(values)
             if not self.settings.filter_grippers:
-                grippers = _gripper_columns(active.fields)
-                values[grippers] = active.values[index, grippers]
-        position = values[active.columns("qpos")]
+                values[active.grippers] = active.values[index, active.grippers]
         # Dora stamps the send time itself; the command only says where it comes from.
         metadata = dict(self.command_metadata)
         if scheduler.blended_chunk_id is not None and index < scheduler.blend_steps:
             metadata["blended_chunk_id"] = scheduler.blended_chunk_id
-        offset = 0
-        for arm in ("right", "left"):
-            if arm in self.settings.arms:
-                self.node.send_output(
-                    f"move_position_{arm}",
-                    _qpos_output(position[offset : offset + 8]),
-                    metadata,
-                )
-                offset += 8
+        for arm, columns in active.commands:
+            self.node.send_output(
+                f"move_position_{arm}", _qpos_output(values[columns]), metadata
+            )
         scheduler.cursor += 1
-        self.last_sent = values
+        self.last_values = values
         if index == 0:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
@@ -292,8 +272,7 @@ class _Executor:
                 active.received_ns,
                 "adopted",
                 active.times_ns[0],
-                plan=active,
-                before=scheduler.before,
+                plan=scheduler.reported,
             )
         if not scheduler.running:
             # Both arms' final commands have been sent. Hold those targets until
@@ -319,7 +298,7 @@ class _Executor:
         ):
             # The old plan has finished: the arm rests on the last command sent.
             # Keep that position in the filter and drop its memory of the motion.
-            self.lowpass.reset_state(self.last_sent)
+            self.lowpass.reset_state(self.last_values)
         scheduler.adopt(
             chunk,
             now_ns,

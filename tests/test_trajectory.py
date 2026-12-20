@@ -53,14 +53,33 @@ def test_a_value_that_is_not_timed_action_rows_is_refused():
             [pa.array(times, type=pa.int64()), action], names=["timestamp_ns", "action"]
         )
 
+    parts = {"action_parts": ["right", "left"], "action_part_sizes": [8, 8]}
     # A row without a time has no place in the plan.
     with pytest.raises(ChunkError, match="timestamp_ns must be integers"):
-        Chunk.from_event({"value": value([0, None], qpos=rows), "metadata": {}})
+        Chunk.from_event({"value": value([0, None], qpos=rows), "metadata": parts})
     # The arms are commanded from qpos: an action without it cannot be played.
     with pytest.raises(ChunkError, match="action needs a qpos field"):
         Chunk.from_event({"value": value([0, 1], qvel=rows), "metadata": {}})
-    ragged = pa.array([[0.0] * 16, [1.0] * 15], type=pa.list_(pa.float32()))
-    with pytest.raises(ChunkError, match="action.qvel rows must be"):
+    # Without the parts nobody knows which values are which arm's.
+    with pytest.raises(ChunkError, match="metadata needs action_parts"):
+        Chunk.from_event({"value": value([0, 1], qpos=rows), "metadata": {}})
+    with pytest.raises(ChunkError, match="metadata needs action_parts"):
         Chunk.from_event(
-            {"value": value([0, 1], qpos=rows, qvel=ragged), "metadata": {}}
+            {
+                "value": value([0, 1], qpos=rows),
+                "metadata": {**parts, "action_part_sizes": [8]},
+            }
         )
+    ragged = pa.array([[0.0] * 16, [1.0] * 15], type=pa.list_(pa.float32()))
+    with pytest.raises(ChunkError, match="action.qvel rows must hold 16 values"):
+        Chunk.from_event(
+            {"value": value([0, 1], qpos=rows, qvel=ragged), "metadata": parts}
+        )
+
+
+def test_a_chunk_whose_arms_lie_elsewhere_than_in_the_plan_is_rejected():
+    # Joined to the plan column by column, it would blend one arm into the other.
+    scheduler = TrajectoryScheduler()
+    scheduler.adopt(chunk(chunk_id="old"), T0, "switch", None, 50)
+    swapped = chunk(parts=(("left", 8), ("right", 8)))
+    assert scheduler.submit(swapped) == "action layout changed"

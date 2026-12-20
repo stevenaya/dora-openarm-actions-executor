@@ -49,7 +49,7 @@ touch the motors: enabling and disabling them is the driver's business.
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
 | `timestamp_ns` | int64 | The row's time: strictly increasing from row to row, not negative. |
-| `action` | struct of list<float32> | The targets, one field per physical quantity. `qpos` is required: 8 joint positions per arm (7 joints, then the gripper), right arm first, then left. Any other field (`qvel`, `qtorque`, ...) is laid out the same way. Each field has the same number of values in every row. |
+| `action` | struct of list<float32> | The targets, one field per physical quantity. `qpos` is required. Every field (`qpos`, `qvel`, `qtorque`, ...) is laid out alike: the parts named in the metadata, one per arm, side by side; the last value of a part is its gripper. |
 
 Every field is handled exactly like `qpos`: resampled, joined to the old plan
 and filtered with the same settings, as if it were more joints. Only `qpos` is
@@ -69,17 +69,20 @@ Rows need not be equally spaced.
 The value holds everything that is played. The metadata only says how the chunk
 as a whole is to be treated.
 
-**Metadata.** Every key is optional.
+**Metadata.** `action_parts` and `action_part_sizes` are required; every other
+key is optional.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
+| `action_parts` | list of string | The parts of one field, in the order of their values: exactly the configured `arms`, in any order. |
+| `action_part_sizes` | list of int | The number of values of each part, at least 1. Their sum is the width of every field. |
 | `takeover_deadline_ns` | int | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
 | `chunk_id` | string | The chunk's name, repeated on commands and receipts. See [chunks without an id](#chunks-without-an-id). |
 | `prior_chunk_id` | string | The `chunk_id` of the plan this chunk's prior was taken from. The chunk is only valid while that plan is the active one. `""` means: computed while there was no plan at all. Absent: not checked. |
 | `episode_attempt_id` | string | The episode the chunk belongs to, see [section 5](#5-episodes). |
 | `reset` | bool | `true`: the chunk was not computed from the running plan. See [reset chunks](#reset-chunks). |
 
-A key that is present must have exactly the type above (a bool is not an
+An optional key that is present must have exactly the type above (a bool is not an
 integer); otherwise the chunk is rejected as invalid. Other metadata is ignored
 and not forwarded.
 
@@ -98,8 +101,8 @@ chunk:
 
 ### 1.3 `move_position_<arm>` outputs
 
-**Value.** A length-one struct array `[{"qpos": list<float32>}]` with the arm's
-8 targets.
+**Value.** A length-one struct array `[{"qpos": list<float32>}]` with the `qpos`
+values of the arm's part.
 
 **Metadata.**
 
@@ -111,8 +114,8 @@ chunk:
 Both are strings and say where the command comes from; nothing else is added.
 The send time is the `timestamp` Dora attaches to every message.
 
-The values are split by position, in the order right, left, over the arms listed
-in `arms`: with `arms: ["left"]` the left arm gets values 0–7.
+Each arm gets the values of its own part, wherever `action_parts` places it:
+with parts `left` (8), `right` (8) the left arm gets values 0–7.
 
 ### 1.4 `receipt` output
 
@@ -188,9 +191,9 @@ not yet due).
 When the wall clock has reached the time of the plan point under the cursor:
 
 1. Take the point's target. With a filter, run it through the filter; with
-   `filter_grippers: false`, put the unfiltered gripper values (index 7 of each
-   arm's 8) back.
-2. Send one message per configured arm.
+   `filter_grippers: false`, put the unfiltered gripper values (the last of each
+   part) back.
+2. Send one message per arm, with the `qpos` values of its part.
 3. Advance the cursor.
 4. If this was the plan's first point, send the `adopted` receipt.
 5. If this was the plan's last point, send the `completed` receipt.
@@ -340,10 +343,10 @@ A rejected chunk never disturbs the active plan or the filter.
 
 | Reason | Checked | Condition |
 | --- | --- | --- |
-| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; `action` without `qpos`; a field with rows of unequal or zero width; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk; a metadata key of the wrong type. |
+| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; `action` without `qpos`; `action_parts` and `action_part_sizes` missing, of unequal length, with a repeated name or a size below 1; parts that are not the configured `arms`; a field whose rows do not hold the sum of the part sizes; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk; a metadata key of the wrong type. |
 | `episode changed` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
 | `execution plan changed` | on arrival | `prior_chunk_id` is not the active plan's `chunk_id` (`""` when there is no plan), or the active plan has no id. Not checked for a reset chunk. |
-| `action fields changed` | on arrival | The chunk's action fields (names, order or widths) differ from the active plan's, running or finished. Only Start and Stop, which forget the plan, allow other fields. |
+| `action layout changed` | on arrival | The chunk's action fields (names or order) or parts (names, order or sizes) differ from the active plan's, running or finished. Only Start and Stop, which forget the plan, allow another layout. |
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
 | `selected window expired` | when taken | Absolute times, and now is past the last row. |
 
@@ -353,7 +356,7 @@ The checks on arrival run in this order, and the first that fails decides:
 2. the episode (`episode changed`);
 3. the value (`invalid chunk`);
 4. `prior_chunk_id` (`execution plan changed`);
-5. the action fields (`action fields changed`).
+5. the action fields and parts (`action layout changed`).
 
 So a metadata key of the wrong type is always reported, while a chunk of another
 episode is dropped silently even if its value is invalid as well.
@@ -415,8 +418,6 @@ This relies on one ordered source of chunks.
 - **`prior_chunk_id` is checked on arrival only.** If the plan changes
   between arrival and takeover, the chunk is still adopted. A chunk based on the
   pending chunk rather than the active one is rejected.
-- **Row width is not checked against `arms`.** A chunk narrower than
-  `8 * len(arms)` yields short or empty commands.
 - **Build time on a slow machine.** The wait in 3.1 is capped at half a period,
   so a build time longer than the period cannot hold a chunk back for ever; the
   price is one late command at the handoff.

@@ -88,32 +88,41 @@ def test_with_a_control_rate_the_chunk_is_resampled_on_its_grid(monkeypatch):
     np.testing.assert_allclose(values(result), [2.8, 3.2, 3.6, 4], atol=1e-5)
 
 
-def test_each_listed_arm_gets_its_eight_values_in_the_order_right_left(monkeypatch):
-    def chunk():
-        row = pa.array([[float(i) for i in range(16)]], type=pa.list_(pa.float32()))
-        value = pa.StructArray.from_arrays(
+def test_each_arm_gets_the_qpos_of_its_part(monkeypatch):
+    def sent(parts, **settings):
+        width = sum(size for _, size in parts)
+        row = pa.array([[float(i) for i in range(width)]], type=pa.list_(pa.float32()))
+        chunk = actions((0,), (0,), parts=parts)
+        chunk["value"] = pa.StructArray.from_arrays(
             [
                 pa.array([0], type=pa.int64()),
                 pa.StructArray.from_arrays([row], names=["qpos"]),
             ],
             names=["timestamp_ns", "action"],
         )
-        return (T0, "actions", {"value": value, "metadata": {}})
-
-    def sent(**settings):
-        result = run(monkeypatch, [START, chunk()], **settings)
-        return {
+        result = run(monkeypatch, [START, (T0, "actions", chunk)], **settings)
+        commands = {
             name: value["qpos"]
             for name, value, _ in result.outputs
             if name != "receipt"
         }
+        return commands, [r.get("rejection_reason") for r in result.receipts]
 
-    assert sent() == {
-        "move_position_right": list(range(8)),
-        "move_position_left": list(range(8, 16)),
+    # The parts say where each arm's values are, whatever their order and size.
+    assert sent((("left", 3), ("right", 5)))[0] == {
+        "move_position_left": [0, 1, 2],
+        "move_position_right": [3, 4, 5, 6, 7],
     }
-    # The values are dealt out over the listed arms only: a lone arm gets the first eight.
-    assert sent(arms=["left"]) == {"move_position_left": list(range(8))}
+    assert sent((("left", 8),), arms=["left"])[0] == {
+        "move_position_left": list(range(8))
+    }
+    # Values for an arm this executor does not drive are never dealt out to another.
+    assert sent((("right", 8), ("left", 8)), arms=["left"]) == (
+        {},
+        [
+            "invalid chunk: action_parts ['right', 'left'] are not the arms ['left']",
+        ],
+    )
 
 
 # --- handing over to the next chunk ------------------------------------------
@@ -595,7 +604,7 @@ def test_a_chunk_with_other_fields_than_the_plan_is_rejected(monkeypatch):
         (r["chunk_id"], r["status"], r.get("rejection_reason")) for r in result.receipts
     ] == [
         ("old", "adopted", None),
-        ("new", "rejected", "action fields changed"),
+        ("new", "rejected", "action layout changed"),
         ("old", "completed", None),
         ("next", "adopted", None),
         ("next", "completed", None),

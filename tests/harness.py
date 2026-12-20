@@ -17,12 +17,16 @@ T0 = (
 )
 
 
-def actions(values, timestamps_ns, width=16, more=(), **metadata):
+BOTH_ARMS = (("right", 8), ("left", 8))
+
+
+def actions(values, timestamps_ns, parts=BOTH_ARMS, more=(), **metadata):
     """Build one `actions` input whose row i holds `values[i]` in every joint.
 
     Each field named in `more` holds the negated values, at the same width.
     """
     names = ["qpos", *more]
+    width = sum(size for _, size in parts)
     action = pa.StructArray.from_arrays(
         [
             pa.array(
@@ -38,7 +42,12 @@ def actions(values, timestamps_ns, width=16, more=(), **metadata):
             [pa.array([int(t) for t in timestamps_ns], type=pa.int64()), action],
             names=["timestamp_ns", "action"],
         ),
-        "metadata": {"chunk_id": "new", **metadata},
+        "metadata": {
+            "chunk_id": "new",
+            "action_parts": [name for name, _ in parts],
+            "action_part_sizes": [size for _, size in parts],
+            **metadata,
+        },
     }
 
 

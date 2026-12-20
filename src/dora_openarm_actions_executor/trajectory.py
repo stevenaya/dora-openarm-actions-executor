@@ -1,6 +1,7 @@
 """Common trajectory timing and handoff, independent of the policy algorithm."""
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -27,6 +28,28 @@ def metadata_fault(metadata):
 
 class ChunkError(ValueError):
     """An `actions` input that violates the input contract."""
+
+
+def _parts(metadata):
+    """Read `(name, size)` of every part of an action row from the metadata."""
+    try:
+        parts = tuple(
+            zip(metadata["action_parts"], metadata["action_part_sizes"], strict=True)
+        )
+    except (KeyError, TypeError, ValueError):
+        parts = ()
+    names = [name for name, _ in parts]
+    if (
+        not parts
+        or len(set(names)) != len(names)
+        or any(type(name) is not str for name in names)
+        or any(type(size) is not int or size < 1 for _, size in parts)
+    ):
+        raise ChunkError(
+            "metadata needs action_parts, a list of distinct names, and "
+            "action_part_sizes, a positive integer for each"
+        )
+    return parts
 
 
 def _interpolate(times_ns, values, sample_ns):
@@ -112,7 +135,8 @@ class Chunk:
     """Parsed input or an adopted, pre-filter control trajectory.
 
     `values` holds the action's fields side by side, in the order of `fields`;
-    every field is resampled, joined and filtered like the others. `times_ns`
+    every field is resampled, joined and filtered like the others. Each field
+    is made of the same `parts`, one per arm, in column order. `times_ns`
     holds one time per row. A parsed timed chunk and every adopted trajectory
     use absolute Unix nanoseconds; a parsed untimed chunk uses offsets from
     zero that are anchored when it is adopted.
@@ -120,21 +144,40 @@ class Chunk:
 
     values: np.ndarray
     times_ns: np.ndarray
-    fields: tuple  # (name, width) of every field, in column order
+    fields: tuple  # the fields' names, in column order
+    parts: tuple  # (name, size) of every part of one field, in column order
     timed: bool
     metadata: dict
     deadline_ns: int | None = None  # adopted later than this: rejected
     received_ns: int | None = None  # when the reader took the chunk from Dora
     owner: object = None  # the input event, kept while its buffers are read
 
+    @cached_property
+    def width(self):
+        """Number of values in one field."""
+        return sum(size for _, size in self.parts)
+
     def columns(self, name):
         """Return the column range of one field."""
-        start = 0
-        for field, width in self.fields:
-            if field == name:
-                return slice(start, start + width)
-            start += width
-        raise KeyError(name)
+        start = self.fields.index(name) * self.width
+        return slice(start, start + self.width)
+
+    @cached_property
+    def grippers(self):
+        """Columns of every field's grippers: the last value of each part."""
+        last = np.cumsum([size for _, size in self.parts]) - 1
+        return np.concatenate(
+            [last + index * self.width for index in range(len(self.fields))]
+        )
+
+    @cached_property
+    def commands(self):
+        """`(part, columns)` of the qpos that each part is commanded with."""
+        commands, start = [], self.columns("qpos").start
+        for name, size in self.parts:
+            commands.append((name, slice(start, start + size)))
+            start += size
+        return commands
 
     @property
     def takeover_ns(self):
@@ -155,22 +198,24 @@ class Chunk:
             # A null time turns the column into floats and fails the integer check.
             times = value.field("timestamp_ns").to_numpy(zero_copy_only=False)
             action = value.field("action")
-            names = [field.name for field in action.type]
+            fields = tuple(field.name for field in action.type)
             columns = [
                 np.asarray(action.field(name).flatten(), dtype=np.float32)
-                for name in names
+                for name in fields
             ]
-            fields = tuple((name, len(action.field(name)[0])) for name in names)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise ChunkError(
                 f"value is not rows of {{timestamp_ns, action}}: {error}"
             ) from None
-        if "qpos" not in names:
+        if "qpos" not in fields:
             raise ChunkError("action needs a qpos field")
-        for (name, width), column in zip(fields, columns):
-            if width == 0 or column.size != rows * width:
+        parts = _parts(metadata)
+        width = sum(size for _, size in parts)
+        for name, column in zip(fields, columns):
+            if column.size != rows * width:
                 raise ChunkError(
-                    f"action.{name} rows must be non-empty and of equal length"
+                    f"action.{name} rows must hold {width} values each, "
+                    "the sum of action_part_sizes"
                 )
         if times.dtype.kind not in "iu":
             raise ChunkError("timestamp_ns must be integers")
@@ -185,14 +230,11 @@ class Chunk:
             raise ChunkError("takeover_deadline_ns requires absolute times")
         return cls(
             values=np.concatenate(
-                [
-                    column.reshape(rows, width)
-                    for column, (_, width) in zip(columns, fields)
-                ],
-                axis=1,
+                [column.reshape(rows, width) for column in columns], axis=1
             ),
             times_ns=times,
             fields=fields,
+            parts=parts,
             timed=timed,
             metadata=metadata,
             deadline_ns=deadline,
@@ -210,9 +252,9 @@ class TrajectoryScheduler:
         self.attempt_id = None
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
-        # The old plan's commanded rows before the active one took over, as
-        # (times, values); None when the active plan joined no running plan.
-        self.before = None
+        # What the adopted receipt reports: the active plan, led by the rows
+        # the old plan commanded before it when it joined a running plan.
+        self.reported = None
 
     def clear(self, metadata):
         """Discard the current and pending trajectories on a lifecycle command."""
@@ -220,7 +262,7 @@ class TrajectoryScheduler:
         self.attempt_id = metadata.get("episode_attempt_id")
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
-        self.before = None
+        self.reported = None
 
     def episode_changed(self, metadata):
         """Whether Start fenced this chunk off before any trajectory was adopted."""
@@ -249,9 +291,12 @@ class TrajectoryScheduler:
             )
             if metadata["prior_chunk_id"] != current_id:
                 return "execution plan changed"
-        if self.active is not None and chunk.fields != self.active.fields:
-            # The filter and the joins carry every field from plan to plan.
-            return "action fields changed"
+        if self.active is not None and (chunk.fields, chunk.parts) != (
+            self.active.fields,
+            self.active.parts,
+        ):
+            # The filter and the joins carry every column from plan to plan.
+            return "action layout changed"
         self.pending = chunk
         return None
 
@@ -312,11 +357,6 @@ class TrajectoryScheduler:
         else:
             sample_ns, current = _control_grid(knots, chunk.values, start_ns, step_ns)
         self.blend_steps = 0
-        self.before = None
-        if join in ("blend", "switch"):
-            # What the old plan commanded before this one takes over.
-            rows = min(self.cursor, int(np.searchsorted(old.times_ns, sample_ns[0])))
-            self.before = old.times_ns[:rows], old.values[:rows]
         if join == "reset":
             old = _hold(old, self.cursor)
         if join in ("blend", "reset"):
@@ -327,6 +367,15 @@ class TrajectoryScheduler:
             old.metadata.get("chunk_id") if self.blend_steps else None
         )
         self.active = replace(chunk, values=current, times_ns=sample_ns, timed=True)
+        self.reported = self.active
+        if join in ("blend", "switch"):
+            # The old plan's rows that were commanded and lie before the new first row.
+            rows = min(self.cursor, int(np.searchsorted(old.times_ns, sample_ns[0])))
+            self.reported = replace(
+                self.active,
+                times_ns=np.concatenate((old.times_ns[:rows], sample_ns)),
+                values=np.concatenate((old.values[:rows], current)),
+            )
         attempt = chunk.metadata.get("episode_attempt_id")
         if attempt is not None:
             self.attempt_id = attempt
