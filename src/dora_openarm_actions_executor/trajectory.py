@@ -29,30 +29,30 @@ class ChunkError(ValueError):
     """An `actions` input that violates the input contract."""
 
 
-def _interpolate(times_ns, positions, sample_ns):
+def _interpolate(times_ns, values, sample_ns):
     """Evaluate shape-preserving PCHIP at absolute times, holding both end poses."""
-    positions = np.asarray(positions, dtype=np.float32)
+    values = np.asarray(values, dtype=np.float32)
     sample_ns = np.asarray(sample_ns, dtype=np.int64)
-    if len(positions) == 1:
-        return np.repeat(positions, len(sample_ns), axis=0)
+    if len(values) == 1:
+        return np.repeat(values, len(sample_ns), axis=0)
     # Seconds relative to the first knot: epoch nanoseconds exceed float64 precision.
     knots = (times_ns - times_ns[0]) / 1e9
     samples = (np.clip(sample_ns, times_ns[0], times_ns[-1]) - times_ns[0]) / 1e9
-    interpolator = PchipInterpolator(knots, positions, axis=0, extrapolate=False)
+    interpolator = PchipInterpolator(knots, values, axis=0, extrapolate=False)
     return interpolator(samples).astype(np.float32)
 
 
-def _control_grid(times_ns, positions, start_ns, step_ns):
+def _control_grid(times_ns, values, start_ns, step_ns):
     """Resample on the control grid from `start_ns`; the last sample is the exact final pose."""
     steps = max(0, (int(times_ns[-1]) - start_ns + step_ns - 1) // step_ns)
     sample_ns = start_ns + np.arange(steps + 1, dtype=np.int64) * step_ns
     # Keep the command period fixed; a sample past the horizon holds the final pose.
-    output = _interpolate(times_ns, positions, sample_ns)
-    output[-1] = positions[-1]
+    output = _interpolate(times_ns, values, sample_ns)
+    output[-1] = values[-1]
     return sample_ns, output
 
 
-def _continue_old(old, times_ns, positions, start_ns, step_ns):
+def _continue_old(old, times_ns, values, start_ns, step_ns):
     """Lead the new rows after `start_ns` with the old plan's points up to it.
 
     The old plan's point on `start_ns` and the one a period earlier become the
@@ -63,21 +63,19 @@ def _continue_old(old, times_ns, positions, start_ns, step_ns):
     lead = np.array([start_ns - step_ns, start_ns], dtype=np.int64)
     lead = lead[lead >= old.times_ns[0]]
     if not later.any() or lead.size == 0:
-        return times_ns, positions
+        return times_ns, values
     return (
         np.concatenate((lead, times_ns[later])),
-        np.concatenate(
-            (_interpolate(old.times_ns, old.positions, lead), positions[later])
-        ),
+        np.concatenate((_interpolate(old.times_ns, old.values, lead), values[later])),
     )
 
 
-def _policy_rows(times_ns, positions, now_ns):
+def _policy_rows(times_ns, values, now_ns):
     """Command one point now, then every remaining row at its own time point."""
     future = times_ns > now_ns
     sample_ns = np.concatenate(([now_ns], times_ns[future])).astype(np.int64)
-    first = _interpolate(times_ns, positions, sample_ns[:1])
-    return sample_ns, np.concatenate((first, positions[future])).astype(np.float32)
+    first = _interpolate(times_ns, values, sample_ns[:1])
+    return sample_ns, np.concatenate((first, values[future])).astype(np.float32)
 
 
 def _blend_trajectories(old, sample_ns, current, duration_ns=None):
@@ -93,7 +91,7 @@ def _blend_trajectories(old, sample_ns, current, duration_ns=None):
     weights = np.ones((count, 1), dtype=np.float32)
     if count > 1:
         weights[:, 0] = 1.0 - elapsed[:count] / elapsed[count - 1]
-    previous = _interpolate(old.times_ns, old.positions, sample_ns[:count])
+    previous = _interpolate(old.times_ns, old.values, sample_ns[:count])
     output = current.copy()
     output[:count] = previous * weights + current[:count] * (1.0 - weights)
     return output, count
@@ -104,7 +102,7 @@ def _hold(old, cursor):
     last = max(cursor, 1)
     return replace(
         old,
-        positions=old.positions[last - 1 : last],
+        values=old.values[last - 1 : last],
         times_ns=np.array([np.iinfo(np.int64).max]),
     )
 
@@ -113,18 +111,30 @@ def _hold(old, cursor):
 class Chunk:
     """Parsed input or an adopted, pre-filter control trajectory.
 
-    `times_ns` holds one time per row of `positions`. A parsed timed chunk and
-    every adopted trajectory use absolute Unix nanoseconds; a parsed untimed
-    chunk uses offsets from zero that are anchored when it is adopted.
+    `values` holds the action's fields side by side, in the order of `fields`;
+    every field is resampled, joined and filtered like the others. `times_ns`
+    holds one time per row. A parsed timed chunk and every adopted trajectory
+    use absolute Unix nanoseconds; a parsed untimed chunk uses offsets from
+    zero that are anchored when it is adopted.
     """
 
-    positions: np.ndarray
+    values: np.ndarray
     times_ns: np.ndarray
+    fields: tuple  # (name, width) of every field, in column order
     timed: bool
     metadata: dict
     deadline_ns: int | None = None  # adopted later than this: rejected
     received_ns: int | None = None  # when the reader took the chunk from Dora
     owner: object = None  # the input event, kept while its buffers are read
+
+    def columns(self, name):
+        """Return the column range of one field."""
+        start = 0
+        for field, width in self.fields:
+            if field == name:
+                return slice(start, start + width)
+            start += width
+        raise KeyError(name)
 
     @property
     def takeover_ns(self):
@@ -144,15 +154,24 @@ class Chunk:
         try:
             # A null time turns the column into floats and fails the integer check.
             times = value.field("timestamp_ns").to_numpy(zero_copy_only=False)
-            actions = value.field("action")
-            positions = np.asarray(actions.flatten(), dtype=np.float32)
-            width = len(actions[0])
+            action = value.field("action")
+            names = [field.name for field in action.type]
+            columns = [
+                np.asarray(action.field(name).flatten(), dtype=np.float32)
+                for name in names
+            ]
+            fields = tuple((name, len(action.field(name)[0])) for name in names)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise ChunkError(
                 f"value is not rows of {{timestamp_ns, action}}: {error}"
             ) from None
-        if width == 0 or positions.size != rows * width:
-            raise ChunkError("action rows must be non-empty and of equal length")
+        if "qpos" not in names:
+            raise ChunkError("action needs a qpos field")
+        for (name, width), column in zip(fields, columns):
+            if width == 0 or column.size != rows * width:
+                raise ChunkError(
+                    f"action.{name} rows must be non-empty and of equal length"
+                )
         if times.dtype.kind not in "iu":
             raise ChunkError("timestamp_ns must be integers")
         times = times.astype(np.int64)
@@ -165,8 +184,15 @@ class Chunk:
         if deadline is not None and not timed:
             raise ChunkError("takeover_deadline_ns requires absolute times")
         return cls(
-            positions=positions.reshape(rows, width),
+            values=np.concatenate(
+                [
+                    column.reshape(rows, width)
+                    for column, (_, width) in zip(columns, fields)
+                ],
+                axis=1,
+            ),
             times_ns=times,
+            fields=fields,
             timed=timed,
             metadata=metadata,
             deadline_ns=deadline,
@@ -184,6 +210,9 @@ class TrajectoryScheduler:
         self.attempt_id = None
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
+        # The old plan's commanded rows before the active one took over, as
+        # (times, values); None when the active plan joined no running plan.
+        self.before = None
 
     def clear(self, metadata):
         """Discard the current and pending trajectories on a lifecycle command."""
@@ -191,6 +220,7 @@ class TrajectoryScheduler:
         self.attempt_id = metadata.get("episode_attempt_id")
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
+        self.before = None
 
     def episode_changed(self, metadata):
         """Whether Start fenced this chunk off before any trajectory was adopted."""
@@ -219,6 +249,9 @@ class TrajectoryScheduler:
             )
             if metadata["prior_chunk_id"] != current_id:
                 return "execution plan changed"
+        if self.active is not None and chunk.fields != self.active.fields:
+            # The filter and the joins carry every field from plan to plan.
+            return "action fields changed"
         self.pending = chunk
         return None
 
@@ -269,18 +302,21 @@ class TrajectoryScheduler:
         if self.running:
             join = "reset" if chunk.metadata.get("reset") else mode
         if step_ns is None:
-            sample_ns, current = _policy_rows(knots, chunk.positions, start_ns)
+            sample_ns, current = _policy_rows(knots, chunk.values, start_ns)
         elif join == "switch":
             sample_ns, current = _control_grid(
-                *_continue_old(old, knots, chunk.positions, start_ns, step_ns),
+                *_continue_old(old, knots, chunk.values, start_ns, step_ns),
                 start_ns,
                 step_ns,
             )
         else:
-            sample_ns, current = _control_grid(
-                knots, chunk.positions, start_ns, step_ns
-            )
+            sample_ns, current = _control_grid(knots, chunk.values, start_ns, step_ns)
         self.blend_steps = 0
+        self.before = None
+        if join in ("blend", "switch"):
+            # What the old plan commanded before this one takes over.
+            rows = min(self.cursor, int(np.searchsorted(old.times_ns, sample_ns[0])))
+            self.before = old.times_ns[:rows], old.values[:rows]
         if join == "reset":
             old = _hold(old, self.cursor)
         if join in ("blend", "reset"):
@@ -290,7 +326,7 @@ class TrajectoryScheduler:
         self.blended_chunk_id = (
             old.metadata.get("chunk_id") if self.blend_steps else None
         )
-        self.active = replace(chunk, positions=current, times_ns=sample_ns, timed=True)
+        self.active = replace(chunk, values=current, times_ns=sample_ns, timed=True)
         attempt = chunk.metadata.get("episode_attempt_id")
         if attempt is not None:
             self.attempt_id = attempt
@@ -306,7 +342,7 @@ class TrajectoryScheduler:
     @property
     def running(self):
         """Whether the active plan still has commands to send."""
-        return self.active is not None and self.cursor < len(self.active.positions)
+        return self.active is not None and self.cursor < len(self.active.values)
 
     @property
     def next_timestamp_ns(self):

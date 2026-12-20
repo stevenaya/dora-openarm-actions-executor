@@ -17,17 +17,25 @@ T0 = (
 )
 
 
-def actions(values, timestamps_ns, width=16, **metadata):
-    """Build one `actions` input whose row i holds `values[i]` in every joint."""
+def actions(values, timestamps_ns, width=16, more=(), **metadata):
+    """Build one `actions` input whose row i holds `values[i]` in every joint.
+
+    Each field named in `more` holds the negated values, at the same width.
+    """
+    names = ["qpos", *more]
+    action = pa.StructArray.from_arrays(
+        [
+            pa.array(
+                [[float(value) * sign] * width for value in values],
+                type=pa.list_(pa.float32()),
+            )
+            for sign in [1.0] + [-1.0] * len(more)
+        ],
+        names=names,
+    )
     return {
         "value": pa.StructArray.from_arrays(
-            [
-                pa.array([int(t) for t in timestamps_ns], type=pa.int64()),
-                pa.array(
-                    [[float(value)] * width for value in values],
-                    type=pa.list_(pa.float32()),
-                ),
-            ],
+            [pa.array([int(t) for t in timestamps_ns], type=pa.int64()), action],
             names=["timestamp_ns", "action"],
         ),
         "metadata": {"chunk_id": "new", **metadata},
@@ -132,6 +140,16 @@ def run(monkeypatch, timeline, **settings):
     return Run(outputs, arrays, times)
 
 
-def first_joint(receipt):
-    """Return the first joint of every row of an adopted receipt's plan."""
-    return np.asarray([row["action"][0] for row in receipt["plan"]])
+def first_joint(receipt, field="qpos"):
+    """Return one field's first joint over the receipt's own plan.
+
+    The old plan's rows that lead a joined plan are left out: the plan's own
+    rows start at the receipt's `timestamp_ns`.
+    """
+    return np.asarray(
+        [
+            row["action"][field][0]
+            for row in receipt["plan"]
+            if row["timestamp_ns"] >= receipt["timestamp_ns"]
+        ]
+    )

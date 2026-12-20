@@ -92,7 +92,11 @@ def test_each_listed_arm_gets_its_eight_values_in_the_order_right_left(monkeypat
     def chunk():
         row = pa.array([[float(i) for i in range(16)]], type=pa.list_(pa.float32()))
         value = pa.StructArray.from_arrays(
-            [pa.array([0], type=pa.int64()), row], names=["timestamp_ns", "action"]
+            [
+                pa.array([0], type=pa.int64()),
+                pa.StructArray.from_arrays([row], names=["qpos"]),
+            ],
+            names=["timestamp_ns", "action"],
         )
         return (T0, "actions", {"value": value, "metadata": {}})
 
@@ -459,12 +463,144 @@ def test_receipts_report_the_adopted_plan_and_the_completion(monkeypatch):
             **common,
             "plan": pa.list_(
                 pa.struct(
-                    [("timestamp_ns", pa.int64()), ("action", pa.list_(pa.float32()))]
+                    [
+                        ("timestamp_ns", pa.int64()),
+                        ("action", pa.struct([("qpos", pa.list_(pa.float32()))])),
+                    ]
                 )
             ),
         },
         common,
     ]
+
+
+def test_receipt_of_a_joined_plan_leads_with_what_the_old_plan_commanded(monkeypatch):
+    def plan_of(new, **settings):
+        result = run(
+            monkeypatch,
+            [
+                START,
+                (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old")),
+                new,
+            ],
+            mode="switch",
+            control_hz=250,
+            filter_mode="off",
+            **settings,
+        )
+        (receipt,) = (
+            r
+            for r in result.receipts
+            if r["chunk_id"] == "new" and r["status"] == "adopted"
+        )
+        rows = [
+            ((row["timestamp_ns"] - T0) / MS, row["action"]["qpos"][0])
+            for row in receipt["plan"]
+        ]
+        return (receipt["timestamp_ns"] - T0) / MS, rows, result
+
+    # The plan is one trajectory: the old plan's commands at 0, 4 and 8 ms, then
+    # the new plan from its takeover at 12 ms, which `timestamp_ns` points at.
+    takeover, rows, result = plan_of(
+        (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS)))
+    )
+    assert takeover == 12
+    assert [when for when, _ in rows[:5]] == [0, 4, 8, 12, 16]
+    np.testing.assert_allclose(
+        [value for _, value in rows[:3]], [0, 0.4, 0.8], atol=1e-6
+    )
+    np.testing.assert_allclose(
+        [value for when, value in rows if when >= takeover],
+        values(result, "new"),
+        atol=1e-6,
+    )
+    # A reset chunk was not computed from the old plan, and a finished plan has
+    # left the arm at rest: neither is part of the new trajectory.
+    for new in (
+        (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS), reset=True)),
+        (T0 + 100 * MS, "actions", actions((10, 10), (0, 40 * MS))),
+    ):
+        takeover, rows, _ = plan_of(new)
+        assert rows[0][0] == takeover
+
+
+def test_every_action_field_is_handled_like_qpos_and_only_qpos_is_commanded(
+    monkeypatch,
+):
+    def played(more):
+        return run(
+            monkeypatch,
+            [
+                START,
+                (
+                    T0,
+                    "actions",
+                    actions((0, 4), (0, 40 * MS), more=more, chunk_id="old"),
+                ),
+                (T0 + 10 * MS, "actions", actions((10, 6), (0, 40 * MS), more=more)),
+            ],
+            mode="blend",
+            control_hz=250,
+            filter_mode="causal",
+            blend_duration_ms=8,
+        )
+
+    result = played(("qvel",))
+    # The harness negates qvel: resampled and blended like qpos, it stays its mirror
+    # image over the whole reported trajectory, the old plan's rows included.
+    (receipt,) = (
+        r
+        for r in result.receipts
+        if r["chunk_id"] == "new" and r["status"] == "adopted"
+    )
+    qpos, qvel = (
+        np.asarray([row["action"][name] for row in receipt["plan"]])
+        for name in ("qpos", "qvel")
+    )
+    assert qpos.shape == qvel.shape and qpos[0, 0] != qpos[-1, 0]
+    np.testing.assert_allclose(qvel, -qpos, atol=1e-6)
+    # The arms get qpos alone, exactly as without the other field.
+    assert {name for name, _, _ in result.outputs} == {
+        "move_position_right",
+        "move_position_left",
+        "receipt",
+    }
+    alone = played(())
+    assert result.commands() == alone.commands()
+    assert all(
+        len(value["qpos"]) == 8 for value, _ in result.named("move_position_left")
+    )
+
+
+def test_a_chunk_with_other_fields_than_the_plan_is_rejected(monkeypatch):
+    # The filter state and the joins carry every field from one plan to the next.
+    result = run(
+        monkeypatch,
+        [
+            START,
+            (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old")),
+            (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS), more=("qvel",))),
+            # Start forgets the plan, and with it its fields.
+            (T0 + 100 * MS, "command", command("start")),
+            (
+                T0 + 100 * MS,
+                "actions",
+                actions((1, 2), (0, 40 * MS), more=("qvel",), chunk_id="next"),
+            ),
+        ],
+        control_hz=250,
+        filter_mode="off",
+    )
+    assert [
+        (r["chunk_id"], r["status"], r.get("rejection_reason")) for r in result.receipts
+    ] == [
+        ("old", "adopted", None),
+        ("new", "rejected", "action fields changed"),
+        ("old", "completed", None),
+        ("next", "adopted", None),
+        ("next", "completed", None),
+    ]
+    assert values(result, "old")[-1] == pytest.approx(4)
 
 
 # --- episodes -----------------------------------------------------------------
@@ -570,7 +706,7 @@ def test_commands_are_filtered_but_the_reported_plan_is_not(monkeypatch, filter_
     )
 
     plan = np.asarray(
-        [row["action"] for row in result.receipts[0]["plan"]], dtype=np.float32
+        [row["action"]["qpos"] for row in result.receipts[0]["plan"]], dtype=np.float32
     )
     output = np.concatenate(
         [

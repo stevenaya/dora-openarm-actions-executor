@@ -46,9 +46,21 @@ def test_a_value_that_is_not_timed_action_rows_is_refused():
     rows = pa.array([[0.0] * 16, [1.0] * 16], type=pa.list_(pa.float32()))
     with pytest.raises(ChunkError, match="not rows of {timestamp_ns, action}"):
         Chunk.from_event({"value": rows, "metadata": {}})
+
+    def value(times, **fields):
+        action = pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
+        return pa.StructArray.from_arrays(
+            [pa.array(times, type=pa.int64()), action], names=["timestamp_ns", "action"]
+        )
+
     # A row without a time has no place in the plan.
-    untimed = pa.StructArray.from_arrays(
-        [pa.array([0, None], type=pa.int64()), rows], names=["timestamp_ns", "action"]
-    )
     with pytest.raises(ChunkError, match="timestamp_ns must be integers"):
-        Chunk.from_event({"value": untimed, "metadata": {}})
+        Chunk.from_event({"value": value([0, None], qpos=rows), "metadata": {}})
+    # The arms are commanded from qpos: an action without it cannot be played.
+    with pytest.raises(ChunkError, match="action needs a qpos field"):
+        Chunk.from_event({"value": value([0, 1], qvel=rows), "metadata": {}})
+    ragged = pa.array([[0.0] * 16, [1.0] * 15], type=pa.list_(pa.float32()))
+    with pytest.raises(ChunkError, match="action.qvel rows must be"):
+        Chunk.from_event(
+            {"value": value([0, 1], qpos=rows, qvel=ragged), "metadata": {}}
+        )

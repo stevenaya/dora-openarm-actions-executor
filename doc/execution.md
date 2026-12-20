@@ -49,7 +49,13 @@ touch the motors: enabling and disabling them is the driver's business.
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
 | `timestamp_ns` | int64 | The row's time: strictly increasing from row to row, not negative. |
-| `action` | list<float32> | The targets, the same number in every row: 8 values per arm (7 joints, then the gripper), right arm first, then left. |
+| `action` | struct of list<float32> | The targets, one field per physical quantity. `qpos` is required: 8 joint positions per arm (7 joints, then the gripper), right arm first, then left. Any other field (`qvel`, `qtorque`, ...) is laid out the same way. Each field has the same number of values in every row. |
+
+Every field is handled exactly like `qpos`: resampled, joined to the old plan
+and filtered with the same settings, as if it were more joints. Only `qpos` is
+sent to the arms; the other fields are reported back in the receipt's `plan`.
+The fields of a plan cannot change while it is the active one (see
+[section 4](#4-rejections)).
 
 The times come in two forms, told apart by the first row's `timestamp_ns`:
 
@@ -116,17 +122,24 @@ One struct per message. Keys that do not apply are absent, never null.
 | --- | --- | --- | --- |
 | `chunk_id` | string | always | The chunk concerned (`""` if it had none). |
 | `status` | string | always | `adopted`, `rejected` or `completed`. |
-| `timestamp_ns` | int64 | always | When what the receipt reports happened. `adopted`: the plan's first command (the first row of `plan`). `rejected`: the rejection. `completed`: the last command going out. |
+| `timestamp_ns` | int64 | always | When what the receipt reports happened. `adopted`: the plan's first command, which is also where the plan takes over inside `plan` (see below). `rejected`: the rejection. `completed`: the last command going out. |
 | `received_timestamp_ns` | int64 | always | When the executor received the chunk. |
 | `control_period_ns` | int64 | `control_hz` set | The period of the control grid, `int(1e9 / control_hz)`. Plan points are multiples of it. |
 | `rejection_reason` | string | `rejected` | See [section 4](#4-rejections). |
-| `plan` | list<struct{`timestamp_ns`: int64, `action`: list<float32>}> | `adopted` | The plan, in the rows of an `actions` input: one per command, with its command time and its targets after blending, **before filtering**. |
+| `plan` | list<struct{`timestamp_ns`: int64, `action`: struct of list<float32>}> | `adopted` | One trajectory in the rows of an `actions` input, with every field the chunk had: one row per command, with its command time and its targets after blending, **before filtering**. |
 
 Metadata: `episode_attempt_id` of the chunk concerned; if the chunk named none,
 the executor's current episode; absent if there is none either.
 
 - `adopted` is sent right after the plan's first command, so building it delays
   no command. The plan is what will be commanded if nothing replaces it.
+- When the plan took over from a running one, `plan` starts with what that old
+  plan commanded before the takeover: its own rows only, from its own first
+  command on. The row whose `timestamp_ns` equals the receipt's `timestamp_ns`
+  is the new plan's first; the rows before it have been commanded already. So
+  one receipt covers at most two chunks, and whoever needs the trajectory
+  around the takeover reads it from this receipt alone. A reset chunk, the
+  first chunk after Start and a chunk after a finished plan have no such rows.
 - `rejected` changes nothing: the active plan goes on as its own `adopted`
   receipt described it.
 - `completed` is sent for every plan that is played to its end, once, after
@@ -306,7 +319,9 @@ always in this case. `prior_chunk_id` is not checked for a reset chunk.
 
 ### 3.5 Filtering
 
-The filter sits at the very end: one plan point in, one command out. It only
+The filter sits at the very end: one plan point in, one command out, every
+field filtered alike (`filter_grippers: false` leaves each field's gripper
+values as planned). It only
 sees points that are actually sent. Its state starts at the first point it sees
 (output = input) and carries across every handoff including a reset chunk. When
 a plan follows one that has finished, the state is set to rest on the last
@@ -325,9 +340,10 @@ A rejected chunk never disturbs the active plan or the filter.
 
 | Reason | Checked | Condition |
 | --- | --- | --- |
-| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; actions of unequal or zero width; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk; a metadata key of the wrong type. |
+| `invalid chunk: <detail>` | on arrival | No rows; value not rows of `{timestamp_ns, action}`; `action` without `qpos`; a field with rows of unequal or zero width; `timestamp_ns` not integers (a null among them included), negative, or not strictly increasing; `takeover_deadline_ns` on an untimed chunk; a metadata key of the wrong type. |
 | `episode changed` | on arrival | See [section 5](#5-episodes). **No receipt is sent.** |
 | `execution plan changed` | on arrival | `prior_chunk_id` is not the active plan's `chunk_id` (`""` when there is no plan), or the active plan has no id. Not checked for a reset chunk. |
+| `action fields changed` | on arrival | The chunk's action fields (names, order or widths) differ from the active plan's, running or finished. Only Start and Stop, which forget the plan, allow other fields. |
 | `late beyond tolerance` | when taken | Now is past `takeover_deadline_ns`. |
 | `selected window expired` | when taken | Absolute times, and now is past the last row. |
 
@@ -336,7 +352,8 @@ The checks on arrival run in this order, and the first that fails decides:
 1. the types of the metadata keys (`invalid chunk`);
 2. the episode (`episode changed`);
 3. the value (`invalid chunk`);
-4. `prior_chunk_id` (`execution plan changed`).
+4. `prior_chunk_id` (`execution plan changed`);
+5. the action fields (`action fields changed`).
 
 So a metadata key of the wrong type is always reported, while a chunk of another
 episode is dropped silently even if its value is invalid as well.

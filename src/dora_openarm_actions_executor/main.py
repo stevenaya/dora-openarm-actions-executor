@@ -106,28 +106,51 @@ def _receipt_scalar(name, item):
     return pa.array([item], type=kind)
 
 
-def _receipt_array(value, plan):
+def _rows(values, width):
+    """Rows of equal width as an Arrow list column, built from the array itself."""
+    rows = len(values)
+    return pa.ListArray.from_arrays(
+        np.arange(0, rows * width + 1, width, dtype=np.int32),
+        pa.array(np.ascontiguousarray(values, dtype=np.float32).reshape(-1)),
+    )
+
+
+def _receipt_array(value, plan, before):
     """Build one receipt; a plan goes in from its arrays, without Python lists.
 
     The plan has the rows of an `actions` input: `{timestamp_ns, action}`.
+    `before`, the old plan's commanded rows up to the takeover, leads it.
     """
     fields = {name: _receipt_scalar(name, item) for name, item in value.items()}
     if plan is not None:
-        rows, width = plan.positions.shape
-        actions = pa.ListArray.from_arrays(
-            np.arange(0, rows * width + 1, width, dtype=np.int32),
-            pa.array(
-                np.ascontiguousarray(plan.positions, dtype=np.float32).reshape(-1)
-            ),
+        times, values = plan.times_ns, plan.values
+        if before is not None:
+            times = np.concatenate((before[0], times))
+            values = np.concatenate((before[1], values))
+        action = pa.StructArray.from_arrays(
+            [
+                _rows(values[:, plan.columns(name)], width)
+                for name, width in plan.fields
+            ],
+            names=[name for name, _ in plan.fields],
         )
         fields["plan"] = pa.ListArray.from_arrays(
-            np.array([0, rows], dtype=np.int32),
+            np.array([0, len(times)], dtype=np.int32),
             pa.StructArray.from_arrays(
-                [pa.array(plan.times_ns.astype(np.int64, copy=False)), actions],
+                [pa.array(times.astype(np.int64, copy=False)), action],
                 names=["timestamp_ns", "action"],
             ),
         )
     return pa.StructArray.from_arrays(list(fields.values()), names=list(fields))
+
+
+def _gripper_columns(fields):
+    """Columns of every field's grippers: the last of each arm's eight values."""
+    columns, start = [], 0
+    for _, width in fields:
+        columns.extend(range(start + 7, start + width, 8))
+        start += width
+    return columns
 
 
 class _Executor:
@@ -154,7 +177,16 @@ class _Executor:
         # How long building a plan takes on this machine, measured as it runs.
         self.build_ns = 0
 
-    def receipt(self, metadata, received_ns, status, timestamp_ns, plan=None, **more):
+    def receipt(
+        self,
+        metadata,
+        received_ns,
+        status,
+        timestamp_ns,
+        plan=None,
+        before=None,
+        **more,
+    ):
         """Publish one message for the chunk that came with `metadata` at `received_ns`."""
         # A refused chunk may carry anything under these two keys.
         chunk_id = metadata.get("chunk_id")
@@ -175,7 +207,7 @@ class _Executor:
             attempt_id = self.scheduler.attempt_id
         self.node.send_output(
             "receipt",
-            _receipt_array(value, plan),
+            _receipt_array(value, plan, before),
             {} if attempt_id is None else {"episode_attempt_id": attempt_id},
         )
 
@@ -227,11 +259,14 @@ class _Executor:
         if next_ns is None or time.time_ns() < next_ns:
             return
         active, index = scheduler.active, scheduler.cursor
-        position = active.positions[index]
+        # Every field goes through the filter; only qpos is sent to the arms.
+        values = active.values[index]
         if self.lowpass is not None:
-            position = self.lowpass.step(position)
+            values = self.lowpass.step(values)
             if not self.settings.filter_grippers:
-                position[7::8] = active.positions[index, 7::8]
+                grippers = _gripper_columns(active.fields)
+                values[grippers] = active.values[index, grippers]
+        position = values[active.columns("qpos")]
         # Dora stamps the send time itself; the command only says where it comes from.
         metadata = dict(self.command_metadata)
         if scheduler.blended_chunk_id is not None and index < scheduler.blend_steps:
@@ -246,16 +281,19 @@ class _Executor:
                 )
                 offset += 8
         scheduler.cursor += 1
-        self.last_sent = position
+        self.last_sent = values
         if index == 0:
             # After the command, so that building the receipt never delays it.
             # RTC consumes pre-filter targets; filtering the prior again causes drift.
+            # `timestamp_ns` is the plan's own first row: the old plan's rows
+            # that lead it in the receipt all come before it.
             self.receipt(
                 active.metadata,
                 active.received_ns,
                 "adopted",
                 active.times_ns[0],
                 plan=active,
+                before=scheduler.before,
             )
         if not scheduler.running:
             # Both arms' final commands have been sent. Hold those targets until
