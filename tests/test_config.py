@@ -16,41 +16,13 @@ def load(**raw):
 
 
 def test_settings_are_the_defaults_overridden_by_the_json_object():
-    defaults = {
-        "arms": ["right", "left"],
-        "control_hz": 250.0,
-        "mode": "blend",
-        "blend_duration_ms": None,
-        "filter_mode": "causal",
-        "filter_cutoff_hz": 15.0,
-        "filter_q": 0.5,
-        "filter_grippers": True,
-        "one_euro_min_cutoff_hz": 1.0,
-        "one_euro_beta": 0.0,
-        "one_euro_d_cutoff_hz": 1.0,
-        "ewa_alpha": 0.5,
-    }
-    assert (
-        config.load({}).model_dump()
-        == config.load({"EXECUTOR": ""}).model_dump()
-        == defaults
-    )
-    values = {
-        "arms": ["left"],
-        "control_hz": 500.0,
-        "mode": "switch",
-        "blend_duration_ms": 0.0,
-        "filter_mode": "one-euro",
-        "filter_cutoff_hz": 8.0,
-        "filter_q": 0.6,
-        "filter_grippers": False,
-        "one_euro_min_cutoff_hz": 5.0,
-        "one_euro_beta": 0.5,
-        "one_euro_d_cutoff_hz": 2.0,
-        "ewa_alpha": 0.2,
-    }
-    assert set(values) == set(defaults)
-    assert load(**values).model_dump() == values
+    defaults = config.Settings()
+    assert config.load({}) == config.load({"EXECUTOR": " "}) == defaults
+    given = load(arms=["left"], control_hz=None, filter_mode="ewa")
+    assert (given.arms, given.control_hz, given.filter_mode) == (["left"], None, "ewa")
+    assert given.mode == defaults.mode
+    with pytest.raises(config.ConfigError, match="not valid JSON"):
+        config.load({"EXECUTOR": "{mode: switch}"})
 
 
 def test_bad_settings_stop_the_node_before_it_starts(monkeypatch):

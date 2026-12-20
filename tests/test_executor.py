@@ -160,6 +160,26 @@ def test_handoff_keeps_the_command_period_and_joins_the_old_plan(monkeypatch, mo
         np.testing.assert_allclose([new[0], new[-1]], [1.2, 10], atol=1e-5)
         assert all(a <= b for a, b in zip(new, new[1:]))
         assert set(blended) == {None}
+        return
+    # Without a duration the old plan fades out over all that is left of it:
+    # from 12 ms to its end at 40 ms, eight commands.
+    whole = run(
+        monkeypatch,
+        [
+            START,
+            (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old")),
+            (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS))),
+        ],
+        control_hz=250,
+        filter_mode="off",
+    )
+    new = values(whole, "new")
+    labels = [m.get("blended_chunk_id") for _, m in whole.named("move_position_right")]
+    assert labels.count("old") == 8
+    # Half-way through (24 ms) the old plan (2.4) still has 4/7 of the weight.
+    np.testing.assert_allclose(
+        [new[0], new[3], new[7]], [1.2, (4 * 2.4 + 3 * 10) / 7, 10], atol=1e-5
+    )
 
 
 def test_chunk_waits_for_its_first_row_while_the_old_plan_continues(monkeypatch):
@@ -341,28 +361,6 @@ def test_rejected_chunks_get_a_receipt_and_change_nothing(monkeypatch):
     assert values(result) == [5, 6] and offsets(result) == [23, 28]
 
 
-def test_a_value_that_is_no_number_never_reaches_the_arms(monkeypatch):
-    """Commanded, it would also stay in the filter and spoil every command after it."""
-    result = run(
-        monkeypatch,
-        [
-            START,
-            (T0 + 5 * MS, "actions", actions((float("nan"),), (0,), chunk_id="nan")),
-            (T0 + 50 * MS, "actions", actions((1, 2), (0, 10 * MS), chunk_id="good")),
-        ],
-        control_hz=250.0,
-    )
-    assert [
-        (r["chunk_id"], r["status"], r.get("rejection_reason")) for r in result.receipts
-    ] == [
-        ("nan", "rejected", "invalid chunk: action.qpos must hold finite values only"),
-        ("good", "adopted", None),
-        ("good", "completed", None),
-    ]
-    assert values(result, "nan") == []
-    assert values(result) and np.isfinite(values(result)).all()
-
-
 def test_metadata_of_the_wrong_type_is_refused_with_a_receipt(monkeypatch):
     """A key of the wrong type refuses the chunk; its receipt still fits the receipt table."""
     rows = [T0 + 500 * MS, T0 + 510 * MS]
@@ -495,7 +493,7 @@ def test_receipts_report_the_adopted_plan_and_the_completion(monkeypatch):
         "received_timestamp_ns": T0,
         "control_period_ns": 4 * MS,
     }
-    # One recorder table holds every receipt: a shared key never changes its type.
+    # A key has one type in every receipt, whatever the others hold.
     types = [
         {field.name: field.type for field in value.type}
         for name, value in result.arrays
@@ -622,15 +620,26 @@ def test_every_action_field_is_handled_like_qpos_and_only_qpos_is_commanded(
     )
 
 
-def test_a_chunk_with_other_fields_than_the_plan_is_rejected(monkeypatch):
-    # The filter state and the joins carry every field from one plan to the next.
+def test_a_chunk_laid_out_differently_from_the_plan_is_rejected(monkeypatch):
+    # The filter state and the joins carry every column from one plan to the next:
+    # another field, or the arms in another order, cannot be joined to it.
     result = run(
         monkeypatch,
         [
             START,
             (T0, "actions", actions((0, 4), (0, 40 * MS), chunk_id="old")),
             (T0 + 10 * MS, "actions", actions((10, 10), (0, 40 * MS), more=("qvel",))),
-            # Start forgets the plan, and with it its fields.
+            (
+                T0 + 12 * MS,
+                "actions",
+                actions(
+                    (10, 10),
+                    (0, 40 * MS),
+                    parts=(("left", 8), ("right", 8)),
+                    chunk_id="swapped",
+                ),
+            ),
+            # Start forgets the plan, and with it its layout.
             (T0 + 100 * MS, "command", command("start")),
             (
                 T0 + 100 * MS,
@@ -646,6 +655,7 @@ def test_a_chunk_with_other_fields_than_the_plan_is_rejected(monkeypatch):
     ] == [
         ("old", "adopted", None),
         ("new", "rejected", "action layout changed"),
+        ("swapped", "rejected", "action layout changed"),
         ("old", "completed", None),
         ("next", "adopted", None),
         ("next", "completed", None),

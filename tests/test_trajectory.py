@@ -75,16 +75,21 @@ def test_a_value_that_is_not_timed_action_rows_is_refused():
         broken = pa.array([[0.0] * 16, [bad] + [1.0] * 15], type=pa.list_(pa.float32()))
         with pytest.raises(ChunkError, match="action.qpos must hold finite values"):
             Chunk.from_event({"value": value([0, 1], qpos=broken), "metadata": parts})
+    # No row at all: there is no first time to place the chunk by.
+    with pytest.raises(ChunkError, match="no action rows"):
+        Chunk.from_event({"value": value([], qpos=rows[:0]), "metadata": parts})
+    with pytest.raises(ChunkError, match="must not be negative"):
+        Chunk.from_event({"value": value([-1, 1], qpos=rows), "metadata": parts})
+    # Offsets are played from arrival: no instant on the clock can be too late for them.
+    with pytest.raises(ChunkError, match="requires absolute times"):
+        Chunk.from_event(
+            {
+                "value": value([0, 1], qpos=rows),
+                "metadata": {**parts, "takeover_deadline_ns": T0},
+            }
+        )
     ragged = pa.array([[0.0] * 16, [1.0] * 15], type=pa.list_(pa.float32()))
     with pytest.raises(ChunkError, match="action.qvel rows must hold 16 values"):
         Chunk.from_event(
             {"value": value([0, 1], qpos=rows, qvel=ragged), "metadata": parts}
         )
-
-
-def test_a_chunk_whose_arms_lie_elsewhere_than_in_the_plan_is_rejected():
-    # Joined to the plan column by column, it would blend one arm into the other.
-    scheduler = TrajectoryScheduler()
-    scheduler.adopt(chunk(chunk_id="old"), T0, "switch", None, 50)
-    swapped = chunk(parts=(("left", 8), ("right", 8)))
-    assert scheduler.submit(swapped) == "action layout changed"
