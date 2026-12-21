@@ -44,7 +44,7 @@ A policy that sends one action at a time should use
 `{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}` and
 a single row with `timestamp_ns: 0`.
 
-[doc/execution.md](doc/execution.md) describes the loop, every branch, the
+[docs/execution.md](docs/execution.md) describes the loop, every branch, the
 message formats and the edge cases.
 
 ## Settings
