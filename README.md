@@ -16,8 +16,7 @@ sends one position command per arm at each plan point.
     - move_position_right
     - move_position_left
     - receipt
-  env:
-    EXECUTOR: '{"control_hz": 250, "filter_mode": "causal", "blend_duration_ms": 100}'
+  args: --control-hz 250 --filter-mode causal --blend-duration-ms 100
 ```
 
 ## What it does
@@ -49,9 +48,21 @@ message formats and the edge cases.
 
 ## Settings
 
-All settings are one JSON object in the environment variable `EXECUTOR` (unset
-or empty means all defaults). It is validated once at startup; an unknown key, a
-wrong type or an out-of-range value stops the node with an error naming the key.
+Each setting is taken from the node's arguments (`--control-hz 250`), else its
+environment variables (`EXECUTOR_CONTROL_HZ=250`), else the experiment file that
+`OPENARM_CONFIG` names (under `nodes:` and the node's id in the dataflow), else
+the default. `dora-openarm-actions-executor --help` lists the arguments. The
+settings are validated once at startup; an unknown key, a wrong type or an
+out-of-range value stops the node with an error naming the key.
+
+```yaml
+# The experiment file that OPENARM_CONFIG names
+nodes:
+  actions-executor:
+    control_hz: 250
+    filter_mode: causal
+    blend_duration_ms: 100
+```
 
 | Key | Default | Meaning |
 | --- | --- | --- |

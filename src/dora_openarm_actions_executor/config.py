@@ -12,27 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Executor settings, read once at startup from the `EXECUTOR` environment variable."""
+"""Executor settings: arguments ``--name``, variables ``EXECUTOR_NAME``, or the experiment file."""
 
-import json
-import os
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import Field, model_validator
+from pydantic_settings import SettingsConfigDict
 
-ENV_VAR = "EXECUTOR"
-
-
-class ConfigError(ValueError):
-    """`EXECUTOR` is not a valid settings object."""
+from .settings import NodeSettings
 
 
-class Settings(BaseModel):
+class Settings(NodeSettings):
     """All executor settings; unknown keys and wrong types are errors."""
 
-    model_config = ConfigDict(
-        extra="forbid", strict=True, allow_inf_nan=False, frozen=True
-    )
+    model_config = SettingsConfigDict(env_prefix="EXECUTOR_", allow_inf_nan=False)
 
     arms: list[Literal["right", "left"]] = Field(["right", "left"], min_length=1)
     # Command rate every chunk is resampled to; None commands the rows as they are.
@@ -71,21 +64,3 @@ class Settings(BaseModel):
         ):
             raise ValueError("filter_cutoff_hz must be less than half control_hz")
         return self
-
-
-def load(environ=None):
-    """Return the validated settings; unset or empty `EXECUTOR` means all defaults."""
-    raw = (os.environ if environ is None else environ).get(ENV_VAR, "")
-    try:
-        data = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError as error:
-        raise ConfigError(f"{ENV_VAR} is not valid JSON: {error}") from None
-    try:
-        return Settings.model_validate(data)
-    except ValidationError as error:
-        problems = "\n".join(
-            f"  {'.'.join((ENV_VAR, *map(str, problem['loc'])))}: {problem['msg']}"
-            f" (got {problem['input']!r})"
-            for problem in error.errors()
-        )
-        raise ConfigError(f"invalid {ENV_VAR} settings:\n{problems}") from None

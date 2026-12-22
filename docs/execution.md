@@ -11,7 +11,8 @@ Code map:
 | `main.py` | Dora I/O, the loop (`_Executor`), commands and receipts as messages. |
 | `trajectory.py` | Chunk parsing, when a chunk takes over, resampling, blend and switch. |
 | `filters.py` | The three output filters. |
-| `config.py` | The `EXECUTOR` settings and their validation. |
+| `config.py` | The settings and their validation. |
+| `settings.py` | Where the settings come from: arguments, environment, the experiment file; the same file in every node that reads its settings this way. |
 
 ## 1. Interfaces
 
@@ -440,7 +441,7 @@ should run the executor without a control rate and without a filter, and send
 untimed chunks:
 
 ```yaml
-EXECUTOR: '{"control_hz": null, "filter_mode": "off", "blend_duration_ms": 0}'
+args: --control-hz null --filter-mode off --blend-duration-ms 0
 ```
 
 ```text

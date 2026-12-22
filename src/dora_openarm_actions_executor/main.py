@@ -15,7 +15,6 @@
 """Node to execute timestamped actions."""
 
 import asyncio
-import sys
 import time
 
 import dora
@@ -23,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 
 from dora_openarm_actions_executor import config, filters
+from dora_openarm_actions_executor.settings import SettingsUnusable, load
 from dora_openarm_actions_executor.trajectory import (
     Chunk,
     ChunkError,
@@ -385,16 +385,11 @@ async def _main_async(settings):
     await dora_task
 
 
-def main():
-    """Execute timestamped actions, configured by the `EXECUTOR` environment variable."""
-    if sys.argv[1:]:
-        raise SystemExit(
-            "dora-openarm-actions-executor takes no command-line arguments; "
-            f"put its settings in the {config.ENV_VAR} environment variable"
-        )
+def main(args=None):
+    """Execute timestamped actions; ``args``: the command line, sys.argv by default."""
     try:
-        settings = config.load()
-    except config.ConfigError as error:
+        settings = load(config.Settings, args)
+    except SettingsUnusable as error:
         raise SystemExit(str(error)) from None
     asyncio.run(_main_async(settings))
 
