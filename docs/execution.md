@@ -12,7 +12,7 @@ Code map:
 | `trajectory.py` | Chunk parsing, when a chunk takes over, resampling, blend and switch. |
 | `filters.py` | The three output filters. |
 | `config.py` | The settings and their validation. |
-| `settings.py` | Where the settings come from: arguments, environment, the experiment file; the same file in every node that reads its settings this way. |
+| `settings.py` | Where the settings come from: arguments, environment, the experiment file. |
 
 ## 1. Interfaces
 
