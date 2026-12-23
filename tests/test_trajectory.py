@@ -2,6 +2,7 @@
 # ruff: noqa: D103
 
 import asyncio
+import json
 import time
 
 import numpy as np
@@ -47,6 +48,33 @@ def test_same_control_grid_for_both_handoff_modes(mode, timed):
     else:
         assert result[0] == (21 if timed else 11)
         assert scheduler.blend_steps == 0 and scheduler.blended_chunk_id is None
+
+
+@pytest.mark.parametrize("mode", ["blend", "switch"])
+@pytest.mark.parametrize("lateness_ns", [0, 12_000_000])
+def test_takeover_between_action_knots_resamples_without_replaying_prefix(mode, lateness_ns):
+    scheduler = TrajectoryScheduler()
+    origin, interval = 1_800_000_000_000_000_001, 33_333_333
+    full = np.arange(8, dtype=np.float64) * interval / 1e9
+    scheduler.adopt(
+        Chunk.from_event(event(full, interval=interval, chunk_id="old")),
+        origin, 4_000_000, mode, None, True,
+    )
+    new = Chunk.from_event(event(
+        full[2:6], interval=interval, action_origin_timestamp_ns=origin,
+        action_window_start=2, takeover_timestamp_ns=origin + 85_000_000,
+        max_lateness_ns=50_000_000, based_on_chunk_id="old",
+    ))
+    assert new.start_ns == origin + 2 * interval
+    assert scheduler.submit(new) is None
+    assert scheduler.take(new.takeover_ns - 1) == (None, None)
+    now = new.takeover_ns + lateness_ns
+    assert scheduler.take(now) == (new, None)
+    scheduler.adopt(new, now, 4_000_000, mode, None, True)
+    assert scheduler.active.start_ns == scheduler.next_timestamp_ns == now
+    np.testing.assert_allclose(scheduler.active.positions[0], (now - origin) / 1e9, atol=1e-7)
+    assert scheduler.active.positions[0, 0] > new.positions[0, 0]
+    assert scheduler.active.positions[0, 0] < new.positions[1, 0]
 
 
 def test_optional_references_early_late_and_expired_leave_old_trajectory_active():
@@ -100,9 +128,62 @@ def test_blend_uses_raw_trajectory():
     assert scheduler.active.positions[0, 0] == 9 and scheduler.blend_steps == 0
 
 
+@pytest.mark.parametrize("mode", ["switch", "blend"])
+def test_cursor_handoff_waits_for_progress_and_does_not_catch_up(mode):
+    scheduler = TrajectoryScheduler()
+    old = Chunk.from_event(event(range(10), interval=20, chunk_id="old", execution_clock="cursor"))
+    scheduler.adopt(old, 1000, 10, mode, None, True)
+    scheduler.advance(1000)
+    scheduler.advance(1010)
+    assert scheduler.cursor == 2
+    new = Chunk.from_event(event(
+        (4, 5, 6, 7), interval=20, action_window_start=3,
+        based_on_chunk_id="old", execution_clock="cursor",
+        reference_origin_ns=20, reference_takeover_ns=80, max_lateness_ns=20,
+    ))
+    assert scheduler.submit(new) is None
+    assert scheduler.take(5000) == (None, None)  # Wall time cannot advance the plan.
+    scheduler.advance(5000)
+    assert scheduler.next_timestamp_ns == 5010  # No burst of overdue targets.
+    for t in range(5010, 5060, 10):
+        scheduler.advance(t)
+    assert scheduler.cursor == 8
+    assert scheduler.take(5059) == (None, None)
+    assert scheduler.take(5060) == (new, None)
+    scheduler.adopt(new, 5060, 10, mode, None, True)
+    assert scheduler.active.positions[0, 0] == 4
+    scheduler.advance(5060)
+    assert scheduler.next_timestamp_ns == 5070
+
+
+def test_cursor_lateness_and_exhausted_reference_do_not_deadlock():
+    scheduler = TrajectoryScheduler()
+    scheduler.adopt(Chunk.from_event(event(range(10), interval=20, chunk_id="old",
+                                           execution_clock="cursor")), 1000, 10, "switch", None, True)
+    new = Chunk.from_event(event((4, 5, 6), interval=20, action_window_start=3,
+                                based_on_chunk_id="old", execution_clock="cursor",
+                                reference_origin_ns=20, reference_takeover_ns=80, max_lateness_ns=20))
+    for i in range(12):
+        scheduler.advance(1000 + i * 10)
+    scheduler.submit(new)
+    assert scheduler.take(1200)[1] == "progress late beyond tolerance"
+    while scheduler.cursor < len(scheduler.active.positions):
+        scheduler.advance(1200)
+    new.metadata["reference_takeover_ns"] = 10_000
+    scheduler.submit(new)
+    assert scheduler.take(20_000)[1] == "reference plan exhausted"
+    assert scheduler.pending is None and scheduler.active.metadata["chunk_id"] == "old"
+    new.metadata.update(reference_takeover_ns=80, inference_started_timestamp_ns=1000)
+    scheduler.cursor = 2  # A paused cursor must not keep a stale result alive forever.
+    scheduler.submit(new)
+    assert scheduler.take(1081)[1] == "cursor result expired"
+    assert scheduler.pending is None
+
+
 @pytest.mark.parametrize("mode", ["blend", "switch"])
 @pytest.mark.parametrize("timed", [False, True])
-def test_executor_handoff_feedback_and_stop(mode, timed):
+def test_executor_handoff_feedback_and_stop(mode, timed, monkeypatch, capsys):
+    monkeypatch.setenv("ACTION_HANDOFF_DIAGNOSTICS", "true")
     async def run():
         actions, commands = asyncio.Queue(maxsize=1), asyncio.Queue()
         done = asyncio.Event()
@@ -182,6 +263,18 @@ def test_executor_handoff_feedback_and_stop(mode, timed):
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+    rows = [json.loads(line.removeprefix("executor_handoff "))
+            for line in capsys.readouterr().out.splitlines() if line.startswith("executor_handoff ")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["chunk_id"] == "second" and row["old_chunk_id"] == "first"
+    assert 0 < row["old_cursor"] < row["old_steps"]
+    assert row["old_next_target_timestamp_ns"] - row["old_last_target_timestamp_ns"] == 4_000_000
+    assert row["next_point_lateness_ms"] == (
+        row["handoff_timestamp_ns"] - row["old_next_target_timestamp_ns"]
+    ) / 1e6
+    assert row["raw_jump_rad"] == row["output_jump_rad"] == (0 if mode == "blend" else 1)
+    assert row["command_gap_ms"] >= 0
 
 
 def test_stop_clears_a_future_handoff():

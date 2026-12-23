@@ -112,6 +112,7 @@ class TrajectoryScheduler:
         self.attempt_id = None
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
+        self._next_send_ns = 0
 
     def clear(self, metadata):
         """Discard the current and pending trajectories on a lifecycle command."""
@@ -119,6 +120,7 @@ class TrajectoryScheduler:
         self.attempt_id = metadata.get("episode_attempt_id")
         self.cursor = self.blend_steps = 0
         self.blended_chunk_id = None
+        self._next_send_ns = 0
 
     def submit(self, chunk):
         """Fence Start's first chunk, then accept task changes from the ordered action stream."""
@@ -144,11 +146,40 @@ class TrajectoryScheduler:
         self.pending = chunk
         return None
 
+    def _reference_offset(self, chunk):
+        return (
+            self.cursor * self.active.interval_ns
+            - int(chunk.metadata["reference_origin_ns"])
+            - int(chunk.metadata.get("action_window_start", 0)) * chunk.interval_ns
+        )
+
     def take(self, now_ns):
         """Return a due chunk or a rejection; an invalid result leaves the old plan active."""
         chunk = self.pending
         if chunk is None or now_ns < chunk.takeover_ns:
             return None, None
+        if "reference_takeover_ns" in chunk.metadata:
+            phase = self.cursor * self.active.interval_ns
+            target = int(chunk.metadata["reference_takeover_ns"])
+            started = chunk.metadata.get("inference_started_timestamp_ns")
+            budget = target - int(chunk.metadata["reference_origin_ns"])
+            if (started is not None and chunk.max_lateness_ns is not None
+                    and now_ns > started + budget + chunk.max_lateness_ns):
+                self.pending = None
+                return chunk, "cursor result expired"
+            if phase < target:
+                if self.cursor < len(self.active.positions):
+                    return None, None
+                self.pending = None
+                return chunk, "reference plan exhausted"
+            if self.next_timestamp_ns is not None and now_ns < self.next_timestamp_ns:
+                return None, None
+            self.pending = None
+            if chunk.max_lateness_ns is not None and phase - target > chunk.max_lateness_ns:
+                return chunk, "progress late beyond tolerance"
+            if self._reference_offset(chunk) > (len(chunk.positions) - 1) * chunk.interval_ns:
+                return chunk, "selected window expired"
+            return chunk, None
         self.pending = None
         if (
             chunk.takeover_ns
@@ -165,10 +196,13 @@ class TrajectoryScheduler:
 
     def adopt(self, chunk, now_ns, step_ns, mode, duration_ns, upsample):
         """Align raw trajectories, then apply only the selected handoff operation."""
-        offset = max(0, now_ns - chunk.start_ns) if chunk.start_ns else 0
+        referenced = "reference_origin_ns" in chunk.metadata
+        offset = self._reference_offset(chunk) if referenced else (
+            max(0, now_ns - chunk.start_ns) if chunk.start_ns else 0
+        )
         current = (
             _upsample_trajectory(chunk.positions, chunk.interval_ns, step_ns, offset)
-            if upsample or chunk.start_ns
+            if upsample or chunk.start_ns or referenced
             else chunk.positions
         )
         old, previous = self.active, None
@@ -178,7 +212,7 @@ class TrajectoryScheduler:
             and self.cursor < len(old.positions)
             and not chunk.metadata.get("reset")
         ):
-            if chunk.start_ns:
+            if chunk.start_ns and not referenced:
                 old_offset = max(0, now_ns - old.start_ns)
                 if old_offset <= (len(old.positions) - 1) * old.interval_ns:
                     previous = _upsample_trajectory(
@@ -201,10 +235,22 @@ class TrajectoryScheduler:
         if attempt is not None:
             self.attempt_id = attempt
         self.cursor = 0
+        self._next_send_ns = now_ns
+
+    def advance(self, sent_ns):
+        """Advance only after submission; cursor-clock playback does not burst to catch up."""
+        self.cursor += 1
+        if self.active.metadata.get("execution_clock") == "cursor":
+            following = self._next_send_ns + self.active.interval_ns
+            self._next_send_ns = (
+                sent_ns + self.active.interval_ns if sent_ns >= following else following
+            )
 
     @property
     def next_timestamp_ns(self):
         """Next unsent command time, or None while holding the final command."""
         if self.active is None or self.cursor >= len(self.active.positions):
             return None
+        if self.active.metadata.get("execution_clock") == "cursor":
+            return self._next_send_ns
         return self.active.start_ns + self.cursor * self.active.interval_ns

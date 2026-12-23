@@ -197,6 +197,32 @@ trajectory continues until the new chunk is due. Feedback uses the adopted chunk
 attempt ID. This assumes one ordered policy output source whose transport discards
 old-generation results; no extra task-control input is required.
 
+Cursor-clock chunks additionally specify `execution_clock: cursor` and old-plan
+offsets `reference_origin_ns` / `reference_takeover_ns`, associated with
+`based_on_chunk_id`. Handoff and lateness then use the actual next-unsent cursor,
+not elapsed wall time. Playback does not burst to catch up after a missed period.
+When inference timing is supplied, the fixed prefix duration plus the lateness
+allowance also bounds wall-clock result age, independently of cursor progress.
+An empty action with `execution_plan_request` requests a fresh cursor snapshot on
+the existing `execution_plan` output; it never changes the active or pending chunk.
+The request must match the active `episode_attempt_id`.
+
+## Handoff Diagnostics
+
+Set `ACTION_HANDOFF_DIAGNOSTICS=true` to emit one `executor_handoff` JSON line
+after the first command of each replacement chunk. Disabled by default; no extra
+Dora output or feedback fields are added. This traces executor submissions, not
+driver dispatch or physical motion.
+
+`old_cursor` is the next unsent point. `next_point_lateness_ms` is handoff time
+minus that point's planned time: positive means overdue, negative means not yet
+due, and null means the old plan is finished. `raw_jump_rad` compares the last
+submitted pre-filter target with the new post-blend first target; `output_jump_rad`
+compares the actual filtered executor outputs. Both are maximum absolute joint
+changes excluding grippers. IDs and timestamps allow matching to recorded chunks.
+`command_gap_ms` measures the gap between those executor outputs. Logging happens
+after command submission, but still adds overhead; enable only for diagnostics.
+
 ## Metadata
 
 Outputs always carry a wall-clock nanosecond `timestamp`. With input `chunk_id`,

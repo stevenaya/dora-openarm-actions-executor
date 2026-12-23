@@ -17,6 +17,7 @@
 import argparse
 import asyncio
 from collections import deque
+import json
 import os
 import time
 
@@ -235,6 +236,10 @@ async def _main_executor(
     lowpass = plan = None
     filter_history = filtered_positions = None
     publish_plan = False
+    diagnose_handoffs = os.getenv("ACTION_HANDOFF_DIAGNOSTICS", "false").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    handoff = last_output = last_output_ns = None
 
     def send_plan(value, attempt_id=None):
         if attempt_id is None:
@@ -298,8 +303,20 @@ async def _main_executor(
                         send_plan(None)
                     plan = None
                     publish_plan = False
+                    handoff = last_output = last_output_ns = None
                 continue
             if not enabled:
+                continue
+            snapshot_request = event["metadata"].get("execution_plan_request")
+            if snapshot_request is not None:
+                if event["metadata"].get("episode_attempt_id") == scheduler.attempt_id:
+                    value = dict(plan) if plan is not None else {"chunk_id": "", "positions": []}
+                    value.update(
+                        cursor=scheduler.cursor,
+                        sampled_timestamp_ns=time.time_ns(),
+                        execution_plan_request=snapshot_request,
+                    )
+                    send_plan(value)
                 continue
             chunk = Chunk.from_event(event, time_scale=time_scale)
             reason = scheduler.submit(chunk)
@@ -312,7 +329,34 @@ async def _main_executor(
             reject(chunk, reason)
         elif chunk is not None:
             step_ns = control_interval if use_upsample else chunk.interval_ns
+            old = scheduler.active if diagnose_handoffs else None
+            old_cursor = scheduler.cursor
+            if diagnose_handoffs and old is not None and old_cursor:
+                old_last_ns = old.start_ns + (old_cursor - 1) * old.interval_ns
+                old_next_ns = scheduler.next_timestamp_ns
+                handoff = {
+                    "chunk_id": chunk.metadata.get("chunk_id"),
+                    "old_chunk_id": old.metadata.get("chunk_id"),
+                    "episode_attempt_id": chunk.metadata.get("episode_attempt_id"),
+                    "mode": mode,
+                    "reset": bool(chunk.metadata.get("reset")),
+                    "handoff_timestamp_ns": now_ns,
+                    "takeover_timestamp_ns": chunk.takeover_ns,
+                    "old_cursor": old_cursor,
+                    "old_steps": len(old.positions),
+                    "old_interval_ns": old.interval_ns,
+                    "old_last_target_timestamp_ns": old_last_ns,
+                    "old_next_target_timestamp_ns": old_next_ns,
+                    # None means the old plan is finished, not a scheduler backlog.
+                    "next_point_lateness_ms": (
+                        None if old_next_ns is None else (now_ns - old_next_ns) / 1e6
+                    ),
+                }
             scheduler.adopt(chunk, now_ns, step_ns, mode, duration_ns, use_upsample)
+            if handoff is not None:
+                delta = scheduler.active.positions[0] - old.positions[old_cursor - 1]
+                handoff["raw_jump_rad"] = float(np.max(np.abs(delta.reshape(-1, 8)[:, :7])))
+            old = None
             if use_filter and lowpass is None:
                 if filter_mode == "one-euro":
                     lowpass = OneEuroLowpass(
@@ -398,7 +442,19 @@ async def _main_executor(
                         output_metadata,
                     )
                     offset += 8
-            scheduler.cursor += 1
+            if diagnose_handoffs:
+                if i_step == 0 and handoff is not None:
+                    delta = position - last_output
+                    handoff.update(
+                        first_command_timestamp_ns=output_metadata["timestamp"],
+                        command_gap_ms=(output_metadata["timestamp"] - last_output_ns) / 1e6,
+                        output_jump_rad=float(np.max(np.abs(delta.reshape(-1, 8)[:, :7]))),
+                    )
+                    print("executor_handoff " + json.dumps(handoff), flush=True)
+                    handoff = None
+                last_output = position.copy()
+                last_output_ns = output_metadata["timestamp"]
+            scheduler.advance(time.time_ns())
             if (scheduler.cursor == len(active.positions)
                     and active.metadata.get("inference_mode") == "stop-and-go"):
                 # Both arms' final commands have been sent. Hold those targets until
@@ -408,7 +464,7 @@ async def _main_executor(
         deadlines = []
         if scheduler.next_timestamp_ns is not None:
             deadlines.append(scheduler.next_timestamp_ns)
-        if scheduler.pending is not None:
+        if scheduler.pending is not None and "reference_takeover_ns" not in scheduler.pending.metadata:
             deadlines.append(scheduler.pending.takeover_ns)
         if deadlines:
             delay_ns = max(0, min(deadlines) - time.time_ns())
