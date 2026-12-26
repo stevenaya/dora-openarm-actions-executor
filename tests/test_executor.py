@@ -783,6 +783,47 @@ def test_stop_ends_the_plan_and_other_episodes_are_fenced_off(monkeypatch):
     assert values(result) == [3, 4]
 
 
+def test_a_resume_plays_again_after_an_intervention(monkeypatch):
+    # The plan the intervention cut is not taken up: the Resume's first chunk
+    # starts on its own rows, as after a Start.
+    result = run(
+        monkeypatch,
+        [
+            (T0, "command", command("start", episode_attempt_id="a")),
+            (
+                T0,
+                "actions",
+                actions(
+                    (0,) * 5,
+                    [10 * MS * i for i in range(5)],
+                    chunk_id="a",
+                    episode_attempt_id="a",
+                    start_attempt_id="a",
+                ),
+            ),
+            (T0 + 15 * MS, "command", command("intervene")),
+            (T0 + 100 * MS, "command", command("resume", episode_attempt_id="c")),
+            (
+                T0 + 100 * MS,
+                "actions",
+                actions(
+                    (7, 8),
+                    (0, 10 * MS),
+                    chunk_id="c",
+                    episode_attempt_id="c",
+                    start_attempt_id="c",
+                ),
+            ),
+        ],
+    )
+    assert [(r["chunk_id"], r["status"]) for r in result.receipts] == [
+        ("a", "adopted"),
+        ("c", "adopted"),
+        ("c", "completed"),
+    ]
+    assert values(result) == [0, 0, 7, 8]
+
+
 # --- filters ------------------------------------------------------------------
 
 

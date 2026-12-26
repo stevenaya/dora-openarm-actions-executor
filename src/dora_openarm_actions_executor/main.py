@@ -31,7 +31,7 @@ from dora_openarm_actions_executor.trajectory import (
 )
 
 QPOS_TYPE = pa.struct([("qpos", pa.list_(pa.float32()))])
-START_COMMANDS = {"start"}
+START_COMMANDS = {"start", "resume"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
 _POLL_NS = 4_000_000
 

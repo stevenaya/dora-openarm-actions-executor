@@ -32,7 +32,7 @@ The value is an Arrow array whose first element is a string.
 
 | Value | Effect |
 | --- | --- |
-| `start` | Enable. |
+| `start`, `resume` | Enable. |
 | `stop`, `intervene`, `quit` | Disable. |
 | anything else | Ignored; nothing changes. |
 

@@ -21,9 +21,9 @@ sends one position command per arm at each plan point.
 
 ## What it does
 
-- **Start and Stop.** The node starts disabled. `start` on `command` enables it;
-  `stop`, `intervene` and `quit` disable it and forget every plan and the filter
-  state. It never enables or disables motors.
+- **Start and Stop.** The node starts disabled. `start` or `resume` on
+  `command` enables it; `stop`, `intervene` and `quit` disable it and forget
+  every plan and the filter state. It never enables or disables motors.
 - **One chunk.** A chunk is `T` rows of joint targets with one time per row,
   either absolute wall-clock times or offsets from zero. With `control_hz` the
   rows are resampled (PCHIP) onto a fixed command grid; with `control_hz: null`
