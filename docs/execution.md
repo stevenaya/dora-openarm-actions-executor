@@ -36,10 +36,11 @@ The value is an Arrow array whose first element is a string.
 | `stop`, `intervene`, `quit` | Disable. |
 | anything else | Ignored; nothing changes. |
 
-Metadata: `episode_attempt_id` (optional string) names the episode that starts.
+A Start, in this document, is a `start` or a `resume`. Its metadata:
+`episode_attempt_id` (optional string) names the episode that starts.
 
 Both groups also clear everything: the waiting action input, the pending chunk,
-the active plan and the filter state. A `start` while already enabled is
+the active plan and the filter state. A Start while already enabled is
 therefore a restart. Nothing is published for a command. The node does not
 touch the motors: enabling and disabling them is the driver's business.
 
@@ -379,7 +380,7 @@ A chunk rejected on arrival does not replace the pending chunk.
 
 ## 5. Episodes
 
-`start` may name an episode (`episode_attempt_id`). A chunk names two: the
+A Start may name an episode (`episode_attempt_id`). A chunk names two: the
 episode it belongs to (`episode_attempt_id`), and the one the last Start named
 when it was asked for (`start_attempt_id`). They differ once the task has
 changed without a Start, which gives the chunks a new episode but not a new
