@@ -16,7 +16,7 @@
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from .settings import NodeSettings
@@ -42,6 +42,12 @@ class Settings(NodeSettings):
     one_euro_d_cutoff_hz: float = Field(1.0, gt=0)
     # Weight of each new point in `ewa`; 1 passes the input through.
     ewa_alpha: float = Field(0.5, gt=0, le=1)
+
+    @field_validator("filter_mode", mode="before")
+    @classmethod
+    def _unquoted_off(cls, value):
+        # YAML reads an unquoted `off` as false.
+        return "off" if value is False else value
 
     @model_validator(mode="after")
     def _each_arm_once(self):

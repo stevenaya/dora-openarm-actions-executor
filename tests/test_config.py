@@ -82,6 +82,13 @@ def test_bad_settings_stop_the_node_before_it_starts(
     assert not executor._main_async.called
 
 
+def test_an_unquoted_off_in_the_experiment_file_is_off(monkeypatch, tmp_path):
+    """YAML reads it as false, and the launcher writes that into the run's file."""
+    experiment = yaml.safe_load("actions-executor: {filter_mode: off}")
+    assert experiment == {"actions-executor": {"filter_mode": False}}
+    assert run(monkeypatch, tmp_path, experiment=experiment).filter_mode == "off"
+
+
 def test_without_a_fixed_rate_ewa_and_off_remain(monkeypatch, tmp_path):
     for filter_mode in ("ewa", "off"):
         settings = run(
