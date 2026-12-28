@@ -80,14 +80,6 @@ def test_a_value_that_is_not_timed_action_rows_is_refused():
         Chunk.from_event({"value": value([], qpos=rows[:0]), "metadata": parts})
     with pytest.raises(ChunkError, match="must not be negative"):
         Chunk.from_event({"value": value([-1, 1], qpos=rows), "metadata": parts})
-    # Offsets are played from arrival: no instant on the clock can be too late for them.
-    with pytest.raises(ChunkError, match="requires absolute times"):
-        Chunk.from_event(
-            {
-                "value": value([0, 1], qpos=rows),
-                "metadata": {**parts, "takeover_deadline_ns": T0},
-            }
-        )
     ragged = pa.array([[0.0] * 16, [1.0] * 15], type=pa.list_(pa.float32()))
     with pytest.raises(ChunkError, match="action.qvel rows must hold 16 values"):
         Chunk.from_event(

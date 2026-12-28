@@ -78,7 +78,7 @@ key is optional.
 | --- | --- | --- |
 | `action_parts` | list of string | The parts of one field, in the order of their values: exactly the configured `arms`, in any order. |
 | `action_part_sizes` | list of int | The number of values of each part, at least 1. Their sum is the width of every field. |
-| `takeover_deadline_ns` | int | Only with absolute times. A chunk taken later than this is rejected. It never delays the takeover. |
+| `takeover_deadline_ns` | int | A chunk taken later than this is rejected. It never delays the takeover. |
 | `chunk_id` | string | The chunk's name, repeated on commands and receipts. See [chunks without an id](#chunks-without-an-id). |
 | `prior_chunk_id` | string | The `chunk_id` of the plan this chunk's prior was taken from. The chunk is only valid while that plan is the active one. `""` means: computed while there was no plan at all. Absent: not checked. |
 | `episode_attempt_id` | string | The episode the chunk belongs to, see [section 5](#5-episodes). |

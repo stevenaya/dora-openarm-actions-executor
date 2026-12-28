@@ -229,9 +229,6 @@ class Chunk:
         if np.any(np.diff(times) <= 0):
             raise ChunkError("timestamp_ns must be strictly increasing")
         timed = bool(times[0] > 0)
-        deadline = metadata.get("takeover_deadline_ns")
-        if deadline is not None and not timed:
-            raise ChunkError("takeover_deadline_ns requires absolute times")
         return cls(
             values=np.concatenate(
                 [column.reshape(rows, width) for column in columns], axis=1
@@ -241,7 +238,7 @@ class Chunk:
             parts=parts,
             timed=timed,
             metadata=metadata,
-            deadline_ns=deadline,
+            deadline_ns=metadata.get("takeover_deadline_ns"),
             received_ns=event.get("received_ns"),
         )
 
